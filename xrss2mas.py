@@ -3,40 +3,78 @@
 xsukax RSS to Mastodon — Multi-Instance Edition
 =================================================
 Single-file cross-platform Python web app.
-Supports multiple Mastodon accounts, per-feed hashtags, and a live scheduler timer.
+Supports multiple Mastodon accounts, per-feed Mastofeed-style message formats,
+PascalCase category hashtags, image uploads, per-account/per-feed round-robin
+post limits, and a live scheduler timer.
 
-Install:  pip install flask apscheduler feedparser requests
-Run:      python rss_mastodon.py
-Access:   http://localhost:5000
+Install:  pip install flask apscheduler feedparser requests python-dotenv
+Run:      python xrss2mas.py
+Access:   http://127.0.0.1:5067
 
 @author   xsukax
-@version  2.0.0
+@forked   ohiofi (2026-12-06) — Added .env first-run credential setup, per-feed Mastofeed-style
+          message templates, separate (FEEDTAGS)/(HASHTAGS) with deduplication, media uploads
+          (write:media), per-account/per-feed round-robin post limits, and browser User-Agent
+          headers for WAF compatibility.
+@version  2.1.0-ohiofi
 @license  GPL-3.0 (https://www.gnu.org/licenses/gpl-3.0.html)
 """
+
+import os
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  CONFIGURATION  ─  Edit and restart to apply
 # ══════════════════════════════════════════════════════════════════════════════
-ADMIN_USERNAME    = "admin"
-ADMIN_PASSWORD    = "admin@123"
-MASTODON_APP_NAME = "xsukax RSS to Mastodon"
-RSS_INTERVAL_MINS = 30        # Feed check interval in minutes
-WEB_HOST          = "0.0.0.0"
-WEB_PORT          = 5000
-DB_PATH           = "rss_mastodon.db"
-POST_LIMIT        = 5         # Max new posts per feed/account pair per run
-API_DELAY         = 0.7       # Seconds between Mastodon API calls
+MASTODON_APP_NAME  = "xsukaxRSStoMastodon"
+RSS_INTERVAL_MINS  = 30        # Feed check interval in minutes
+WEB_HOST           = "127.0.0.1"
+WEB_PORT           = 5067
+BASE_DIR           = os.path.dirname(os.path.abspath(__file__))
+DB_PATH            = os.path.join(BASE_DIR, "rss_mastodon.db")
+ENV_FILE           = os.path.join(BASE_DIR, ".env")
+DEFAULT_POST_LIMIT = 5         # Max new posts per feed/account pair per run
+API_DELAY          = 0.7       # Seconds between Mastodon API calls
+DEFAULT_MSG_FORMAT = "(TITLE)\n\n(LINK)\n\n(FEEDTAGS) (HASHTAGS)\n\n(SUMMARY)"
 # ══════════════════════════════════════════════════════════════════════════════
 
-import os, re, sys, time, json, secrets, logging, sqlite3
+import re, sys, time, json, secrets, logging, sqlite3
 import html as _html, threading
+from dotenv import load_dotenv
 from datetime import datetime
 from functools import wraps
 from urllib.parse import urlencode, urlparse
 
+# ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+load_dotenv(ENV_FILE)
+
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
+
+def save_admin_env(username: str, password: str) -> None:
+    global ADMIN_USERNAME, ADMIN_PASSWORD
+    lines = []
+    if os.path.exists(ENV_FILE):
+        with open(ENV_FILE, "r", encoding="utf-8") as f:
+            lines = [
+                ln for ln in f.read().splitlines()
+                if not ln.startswith(("ADMIN_USERNAME=", "ADMIN_PASSWORD="))
+            ]
+    # Escape backslashes/quotes for safe .env parsing
+    safe_user = username.replace("\\", "\\\\").replace('"', '\\"')
+    safe_pass = password.replace("\\", "\\\\").replace('"', '\\"')
+    lines.append(f'ADMIN_USERNAME="{safe_user}"')
+    lines.append(f'ADMIN_PASSWORD="{safe_pass}"')
+
+    with open(ENV_FILE, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(ENV_FILE, 0o600)
+
+    ADMIN_USERNAME = username
+    ADMIN_PASSWORD = password
+
 # ─── Dependency guard ─────────────────────────────────────────────────────────
 import importlib.util as _ilu
-_missing = [p for p in ("requests","feedparser","flask","apscheduler") if not _ilu.find_spec(p)]
+_missing = [p for p in ("requests","feedparser","flask","apscheduler","dotenv") if not _ilu.find_spec(p)]
 if _missing:
     sys.exit("Missing: pip install " + " ".join(_missing))
 
@@ -47,7 +85,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
 APP_NAME    = "xsukax RSS to Mastodon"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0-ohiofi"
 
 logging.basicConfig(level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -78,6 +116,7 @@ CREATE TABLE IF NOT EXISTS feeds (
     url             TEXT UNIQUE NOT NULL,
     name            TEXT NOT NULL DEFAULT '',
     hashtags        TEXT NOT NULL DEFAULT '',
+    message_format  TEXT NOT NULL DEFAULT '',
     active          INTEGER NOT NULL DEFAULT 1,
     last_fetched_at TEXT,
     last_status     TEXT NOT NULL DEFAULT 'pending',
@@ -119,8 +158,15 @@ CREATE TABLE IF NOT EXISTS run_log (
 # Columns to add if upgrading from an older schema
 _MIGRATIONS = [
     ("feeds", "hashtags", "TEXT NOT NULL DEFAULT ''"),
+    ("feeds", "message_format", "TEXT NOT NULL DEFAULT ''"),
+    ("feeds", "post_limit", "INTEGER NOT NULL DEFAULT 5"),
+    ("mastodon_accounts", "post_limit", "INTEGER NOT NULL DEFAULT 5"),
 ]
 
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+}
 
 def open_db() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -135,6 +181,10 @@ def get_db() -> sqlite3.Connection:
         g.db = open_db()
     return g.db
 
+@app.before_request
+def _require_initial_setup():
+    if not ADMIN_PASSWORD and request.endpoint not in ("login", "static"):
+        return redirect(url_for("login"))
 
 @app.teardown_appcontext
 def _close_db(_):
@@ -239,65 +289,197 @@ def account_display(a: dict) -> str:
 #  RSS PARSING
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _extract_image_url(e, raw_html: str) -> str:
+    # 1. <itunes:image> or <image>
+    img_field = getattr(e, "image", None)
+    if isinstance(img_field, dict) and img_field.get("href"):
+        return img_field["href"].strip()
+    if isinstance(img_field, str) and img_field.strip():
+        return img_field.strip()
+    # 2. <media:content> / <media:thumbnail>
+    for media in getattr(e, "media_content", []) or []:
+        if media.get("url"):
+            return media["url"].strip()
+    for thumb in getattr(e, "media_thumbnail", []) or []:
+        if thumb.get("url"):
+            return thumb["url"].strip()
+    # 3. Image enclosures
+    for enc in getattr(e, "enclosures", []) or []:
+        if enc.get("type", "").startswith("image/") and (enc.get("href") or enc.get("url")):
+            return (enc.get("href") or enc.get("url")).strip()
+    # 4. First <img> tag in HTML description/content
+    if raw_html:
+        m = re.search(r'<img[^>]+src=["\']([^"\']+)["\']', raw_html, re.IGNORECASE)
+        if m:
+            return _html.unescape(m.group(1)).strip()
+    return ""
+
+def _extract_categories(e) -> list:
+    cats = []
+    for tag in getattr(e, "tags", []) or []:
+        term = (tag.get("term") or tag.get("label") or "").strip()
+        if term:
+            cats.append(term)
+    return cats
+
 def parse_feed(url: str) -> list:
     try:
-        parsed = feedparser.parse(url, agent=f"{APP_NAME}/{APP_VERSION}")
+        resp = requests.get(url, headers=BROWSER_HEADERS, timeout=15)
+        resp.raise_for_status()
+        parsed = feedparser.parse(resp.content)
         items  = []
         for e in parsed.entries:
-            guid  = (getattr(e,"id",None) or getattr(e,"link",None) or "").strip()
-            title = _html.unescape(getattr(e,"title","Untitled").strip())
-            link  = getattr(e,"link","").strip()
-            desc  = ""
+            link  = getattr(e, "link", "").strip()
+            guid  = (getattr(e, "id", None) or link or "").strip()
+            if not link and guid.startswith(("http://", "https://")):
+                link = guid
+            title = _html.unescape(getattr(e, "title", "Untitled").strip())
+
+            raw_desc = ""
             if hasattr(e, "summary"):
-                desc = e.summary
-            elif getattr(e,"content",None):
-                desc = e.content[0].get("value","")
-            desc = _html.unescape(re.sub(r"<[^>]+>","",desc).strip())
-            if len(desc) > 200:
-                desc = desc[:200] + "…"
+                raw_desc = e.summary
+            elif getattr(e, "content", None):
+                raw_desc = e.content[0].get("value", "")
+
+            image_url  = _extract_image_url(e, raw_desc)
+            categories = _extract_categories(e)
+
+            desc = _html.unescape(re.sub(r"<[^>]+>", " ", raw_desc))
+            desc = re.sub(r"\s+", " ", desc).strip()
+
             if guid:
-                items.append({"guid":guid,"title":title,"link":link,"desc":desc})
+                items.append({
+                    "guid":       guid,
+                    "title":      title,
+                    "link":       link,
+                    "desc":       desc,
+                    "image":      image_url,
+                    "categories": categories,
+                })
         return items
     except Exception as exc:
         logger.error("Feed parse [%s]: %s", url, exc)
         return []
 
 
+
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  MASTODON POSTING
 # ══════════════════════════════════════════════════════════════════════════════
 
-def format_toot(item: dict, feed_name: str, hashtags: str = "") -> str:
-    """Build a ≤500-char status with the feed's custom hashtags."""
-    src = feed_name or "RSS Feed"
-    tag_parts = ["#RSS", "#xsukaxRSS"]
-    for t in (hashtags or "").split(","):
-        t = t.strip().lstrip("#")
-        if t and re.match(r"^\w+$", t, re.UNICODE):
-            tag_parts.append(f"#{t}")
-    tags = " ".join(tag_parts)
+def _truncate_clean(text: str, max_len: int) -> str:
+    if max_len <= 0:
+        return ""
+    if len(text) <= max_len:
+        return text
+    if max_len == 1:
+        return "…"
+    cut = text[: max_len - 1]
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    return cut.rstrip(" ,;:-") + "…"
 
-    body = f"📰 {src}\n\n{item['title']}"
-    if item.get("link"):
-        body += f"\n\n{item['link']}"
-    body += f"\n\n{tags}"
+def format_toot(item: dict, feed: dict) -> tuple:
+    """Returns (status_text, wants_image_bool)."""
+    tpl = (feed.get("message_format") or "").strip() or DEFAULT_MSG_FORMAT
+    wants_image = "(IMAGE)" in tpl
 
-    if len(body) > 490:
-        base = f"📰 {src}\n\n\n\n{item.get('link','')}\n\n{tags}"
-        budget = max(10, 490 - len(base))
-        body = f"📰 {src}\n\n{item['title'][:budget]}…"
-        if item.get("link"):
-            body += f"\n\n{item['link']}"
-        body += f"\n\n{tags}"
-    return body
+    # Remove (IMAGE) token and collapse any blank lines it leaves behind
+    text = re.sub(r"[ \t]*\(IMAGE\)[ \t]*", "", tpl)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+
+    title = (item.get("title") or "").strip()
+    link  = (item.get("link") or "").strip()
+    desc  = (item.get("desc") or "").strip()
+
+    # 1. Build (HASHTAGS) from user-specified feed hashtags (preserving order & casing)
+    seen = set()
+    manual_tags = []
+    for raw in (feed.get("hashtags") or "").split(","):
+        cleaned = re.sub(r"[^A-Za-z0-9]", "", raw.strip().lstrip("#"))
+        if not cleaned or cleaned.isdigit():
+            continue
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            manual_tags.append(f"#{cleaned}")
+    manual_tags_str = ", ".join(manual_tags)
+
+    # 2. Build (FEEDTAGS) from RSS <category> tags, skipping any already in (HASHTAGS)
+    feed_tags = []
+    for raw in (item.get("categories") or []):
+        words = re.findall(r"[A-Za-z0-9]+", _html.unescape(str(raw)))
+        if not words:
+            continue
+        pascal_case_tag = "".join(w[0].upper() + w[1:] for w in words)
+        if pascal_case_tag.isdigit():
+            continue
+        key = pascal_case_tag.lower()
+        if key not in seen:
+            seen.add(key)
+            feed_tags.append(f"#{pascal_case_tag}")
+    feed_tags_str = ", ".join(feed_tags)
+
+    text = text.replace("(TITLE)", title)
+    text = text.replace("(LINK)", link)
+    text = text.replace("(FEEDTAGS)", feed_tags_str)
+    text = text.replace("(HASHTAGS)", manual_tags_str)
+
+    # Clean up extra spaces/commas if either (FEEDTAGS) or (HASHTAGS) is empty
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r" *\n *", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+
+    if "(SUMMARY)" in text:
+        without_summary = text.replace("(SUMMARY)", "")
+        remaining = 500 - len(without_summary)
+        trimmed_desc = _truncate_clean(desc, remaining) if (desc and remaining > 10) else ""
+        text = text.replace("(SUMMARY)", trimmed_desc)
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+
+    if len(text) > 500:
+        text = _truncate_clean(text, 500)
+
+    return text, wants_image
+
+
+
+def _upload_image(instance_url: str, access_token: str, image_url: str) -> str:
+    if not image_url:
+        return ""
+    try:
+        img_resp = requests.get(
+            image_url,
+            headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"},
+            timeout=15,
+        )
+        img_resp.raise_for_status()
+        ctype = img_resp.headers.get("Content-Type", "image/jpeg").split(";")[0].strip()
+        if not ctype.startswith("image/"):
+            return ""
+        media_resp = requests.post(
+            instance_url.rstrip("/") + "/api/v2/media",
+            headers={"Authorization": f"Bearer {access_token}"},
+            files={"file": ("image", img_resp.content, ctype)},
+            timeout=30,
+        )
+        if media_resp.status_code in (200, 202):
+            return str(media_resp.json().get("id", ""))
+    except Exception as exc:
+        logger.warning("Image upload skipped [%s]: %s", image_url, exc)
+    return ""
+
+
 
 
 def execute_feed_run(triggered_by: str = "auto") -> tuple:
     """
     Core scheduler job.
-    For each active feed → for each linked account → post unseen items.
-    Returns (posted, skipped, errors, log_lines).
-    Uses its own DB connection — safe to call from background threads.
+    Fetches each active feed once, then interleaves unseen items per account
+    using round-robin rotation across linked feeds, enforcing both per-feed
+    and per-account post_limit caps.
     """
     conn = open_db()
     try:
@@ -306,18 +488,22 @@ def execute_feed_run(triggered_by: str = "auto") -> tuple:
         if not feeds:
             return 0, 0, 0, ["No active feeds."]
 
+        accounts = [dict(r) for r in
+                    conn.execute("SELECT * FROM mastodon_accounts WHERE access_token != '' ORDER BY id").fetchall()]
+        if not accounts:
+            return 0, 0, 0, ["No Mastodon accounts connected."]
+
         posted = skipped = errors = 0
         lines  = []
 
+        # 1. Fetch & parse each active feed once
+        feed_items = {}
         for feed in feeds:
-            # Accounts this feed is wired to
-            accs = [dict(r) for r in conn.execute("""
-                SELECT ma.* FROM mastodon_accounts ma
-                JOIN feed_accounts fa ON fa.account_id = ma.id
-                WHERE fa.feed_id = ? AND ma.access_token != ''
-            """, (feed["id"],)).fetchall()]
-
-            if not accs:
+            has_accs = conn.execute(
+                "SELECT 1 FROM feed_accounts fa JOIN mastodon_accounts ma ON ma.id=fa.account_id "
+                "WHERE fa.feed_id=? AND ma.access_token!=''", (feed["id"],)
+            ).fetchone()
+            if not has_accs:
                 lines.append(f"⚠ No accounts linked: {feed['name']}")
                 continue
 
@@ -331,46 +517,96 @@ def execute_feed_run(triggered_by: str = "auto") -> tuple:
             if not items:
                 errors += 1
                 lines.append(f"✗ Fetch failed: {feed['url']}")
+            else:
+                feed_items[feed["id"]] = (feed, items)
+
+        # 2. For each account, rotate linked feeds & interleave up to account['post_limit']
+        for acc in accounts:
+            lbl = account_display(acc)
+            acc_limit = max(1, int(acc.get("post_limit") or DEFAULT_POST_LIMIT))
+
+            linked = [dict(r) for r in conn.execute("""
+                SELECT f.* FROM feeds f
+                JOIN feed_accounts fa ON fa.feed_id = f.id
+                WHERE fa.account_id = ? AND f.active = 1
+                ORDER BY f.id
+            """, (acc["id"],)).fetchall()]
+
+            linked = [f for f in linked if f["id"] in feed_items]
+            if not linked:
                 continue
 
-            for acc in accs:
-                lbl = account_display(acc)
+            # Rotate starting feed based on saved round-robin cursor
+            rr_key = f"rr_idx_{acc['id']}"
+            offset = int(cfg_get(rr_key, "0") or 0) % len(linked)
+            rotated = linked[offset:] + linked[:offset]
+            cfg_set(rr_key, str((offset + 1) % len(linked)))
+
+            # Build per-feed queues capped by each feed's post_limit (oldest-first)
+            queues = []
+            for f in rotated:
+                _, raw_items = feed_items[f["id"]]
                 unseen = [
-                    i for i in items
+                    i for i in raw_items
                     if not conn.execute(
                         "SELECT 1 FROM posted_items WHERE feed_id=? AND account_id=? AND item_guid=?",
-                        (feed["id"], acc["id"], i["guid"])
+                        (f["id"], acc["id"], i["guid"])
                     ).fetchone()
                 ]
-                unseen   = list(reversed(unseen))  # oldest-first
-                to_post  = unseen[:POST_LIMIT]
-                skipped += max(0, len(unseen) - POST_LIMIT)
+                unseen = list(reversed(unseen))
+                f_limit = max(1, int(f.get("post_limit") or DEFAULT_POST_LIMIT))
+                queues.append((f, unseen[:f_limit]))
+                skipped += max(0, len(unseen) - f_limit)
 
-                for item in to_post:
-                    try:
-                        resp = requests.post(
-                            acc["instance_url"].rstrip("/") + "/api/v1/statuses",
-                            data={"status":     format_toot(item, feed["name"], feed.get("hashtags","")),
-                                  "visibility": "public"},
-                            headers={"Authorization": f"Bearer {acc['access_token']}"},
-                            timeout=15,
+            # Interleave 1 post per feed in rotation until acc_limit is reached
+            to_post = []
+            while len(to_post) < acc_limit and any(q for _, q in queues):
+                for f, q in queues:
+                    if q and len(to_post) < acc_limit:
+                        to_post.append((f, q.pop(0)))
+
+            # Any remaining queued items deferred due to acc_limit count as skipped this run
+            skipped += sum(len(q) for _, q in queues)
+
+            # 3. Publish selected items for this account
+            for feed, item in to_post:
+                try:
+                    status_text, wants_image = format_toot(item, feed)
+                    if not status_text and not wants_image:
+                        continue
+
+                    media_ids = []
+                    if wants_image and item.get("image"):
+                        mid = _upload_image(acc["instance_url"], acc["access_token"], item["image"])
+                        if mid:
+                            media_ids.append(mid)
+
+                    payload = {"status": status_text, "visibility": "public"}
+                    if media_ids:
+                        payload["media_ids[]"] = media_ids
+
+                    resp = requests.post(
+                        acc["instance_url"].rstrip("/") + "/api/v1/statuses",
+                        data=payload,
+                        headers={"Authorization": f"Bearer {acc['access_token']}"},
+                        timeout=15,
+                    )
+                    data = resp.json()
+                    if data.get("id"):
+                        conn.execute(
+                            "INSERT OR IGNORE INTO posted_items (feed_id,account_id,item_guid) VALUES(?,?,?)",
+                            (feed["id"], acc["id"], item["guid"])
                         )
-                        data = resp.json()
-                        if data.get("id"):
-                            conn.execute(
-                                "INSERT OR IGNORE INTO posted_items (feed_id,account_id,item_guid) VALUES(?,?,?)",
-                                (feed["id"], acc["id"], item["guid"])
-                            )
-                            conn.commit()
-                            posted += 1
-                            lines.append(f"✓ [{lbl}] {item['title'][:60]}")
-                        else:
-                            errors += 1
-                            lines.append(f"✗ [{lbl}] API: {data.get('error', resp.text[:50])}")
-                    except Exception as exc:
+                        conn.commit()
+                        posted += 1
+                        lines.append(f"✓ [{lbl}] ({feed['name']}) {item['title'][:55]}")
+                    else:
                         errors += 1
-                        lines.append(f"✗ [{lbl}] Exception: {str(exc)[:70]}")
-                    time.sleep(API_DELAY)
+                        lines.append(f"✗ [{lbl}] API: {data.get('error', resp.text[:50])}")
+                except Exception as exc:
+                    errors += 1
+                    lines.append(f"✗ [{lbl}] Exception: {str(exc)[:70]}")
+                time.sleep(API_DELAY)
 
         return posted, skipped, errors, lines
     finally:
@@ -471,6 +707,7 @@ TEMPLATE = r"""<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{ APP_NAME }}{% if page %} · {{ page|replace('_',' ')|title }}{% endif %}</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%23f26522'/%3E%3Ccircle cx='6.5' cy='17.5' r='2' fill='%23fff'/%3E%3Cpath d='M4.5 11.5a8 8 0 0 1 8 8' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round'/%3E%3Cpath d='M4.5 6a13.5 13.5 0 0 1 13.5 13.5' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E">
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f6f8fa;color:#24292f;font-size:14px;line-height:1.5;min-height:100vh}
@@ -507,16 +744,16 @@ a{color:#0969da;text-decoration:none}a:hover{text-decoration:underline}
 .pf.pfo{background:linear-gradient(90deg,#bc4c00,#e16a2e)}.pf.pfg{background:linear-gradient(90deg,#1a7f37,#57ab5a)}
 .fg{margin-bottom:14px}
 label{display:block;font-size:13px;font-weight:600;margin-bottom:5px}label .h{font-weight:400;color:#57606a;font-size:12px;margin-left:4px}
-input[type=text],input[type=password],input[type=url],input[type=search]{width:100%;padding:5px 12px;border:1px solid #d0d7de;border-radius:6px;font-size:14px;background:#fff;outline:none;transition:border-color .15s,box-shadow .15s}
-input:focus{border-color:#0969da;box-shadow:0 0 0 3px rgba(9,105,218,.15)}
+input[type=text],input[type=number],input[type=password],input[type=url],input[type=search],textarea{width:100%;padding:8px 12px;border:1px solid #d0d7de;border-radius:6px;font-size:13px;font-family:inherit;background:#fff;outline:none;transition:border-color .15s,box-shadow .15s}
+input:focus,textarea:focus{border-color:#0969da;box-shadow:0 0 0 3px rgba(9,105,218,.15)}
 .row{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end}.row .fg{flex:1;min-width:180px;margin-bottom:0}
 .acc-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px;margin-top:6px}
 .acc-check{display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid #d0d7de;border-radius:6px;cursor:pointer;transition:background .12s,border-color .12s;background:#fff}
 .acc-check:hover{background:#f6f8fa;border-color:#0969da}
 .acc-check input[type=checkbox]{accent-color:#0969da;width:15px;height:15px;cursor:pointer;flex-shrink:0}
-.acc-check-label{font-size:12px;line-height:1.4}
-.acc-check-label strong{display:block;color:#24292f;font-size:13px}
-.acc-check-label span{color:#57606a;font-size:11px}
+.acc-check-label{font-size:12px;line-height:1.4;min-width:0;flex:1}
+.acc-check-label strong{display:block;color:#24292f;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.acc-check-label span{display:block;color:#57606a;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .acc-check.selected{border-color:#0969da;background:#ddf4ff}
 .btn{display:inline-flex;align-items:center;gap:5px;padding:5px 16px;border-radius:6px;font-size:13px;font-weight:500;cursor:pointer;border:1px solid rgba(31,35,40,.15);line-height:20px;white-space:nowrap;text-decoration:none!important;transition:filter .12s,opacity .12s}
 .btn:active{filter:brightness(.92)}
@@ -526,9 +763,10 @@ input:focus{border-color:#0969da;box-shadow:0 0 0 3px rgba(9,105,218,.15)}
 .bm{background:#6364ff;color:#fff}.bm:hover{background:#5252d4;color:#fff}
 .bo{background:#bc4c00;color:#fff}.bo:hover{background:#953800;color:#fff}
 .sm{padding:3px 10px;font-size:12px}
+.tbl-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
 table{width:100%;border-collapse:collapse}
-th{background:#f6f8fa;padding:8px 12px;text-align:left;font-size:12px;font-weight:600;color:#57606a;text-transform:uppercase;letter-spacing:.5px;border-bottom:1px solid #d0d7de;white-space:nowrap}
-td{padding:9px 12px;border-bottom:1px solid #eaeef2;vertical-align:middle}
+th{background:#f6f8fa;padding:8px 9px;text-align:left;font-size:11px;font-weight:600;color:#57606a;text-transform:uppercase;letter-spacing:.4px;border-bottom:1px solid #d0d7de;white-space:nowrap}
+td{padding:8px 9px;border-bottom:1px solid #eaeef2;vertical-align:middle}
 tr:last-child td{border-bottom:none}tr:hover td{background:#f6f8fa}
 .b{display:inline-flex;align-items:center;gap:3px;padding:2px 8px;border-radius:20px;font-size:11px;font-weight:600;border:1px solid;white-space:nowrap}
 .bg{background:#dafbe1;color:#1a7f37;border-color:#4ac26b40}.br{background:#ffebe9;color:#a40e26;border-color:#ff818240}
@@ -551,25 +789,44 @@ tr:last-child td{border-bottom:none}tr:hover td{background:#f6f8fa}
 .llo{text-align:center;margin-bottom:28px}.llo h1{font-size:18px;font-weight:700;margin-top:10px}.llo p{font-size:12px;color:#57606a;margin-top:2px}
 .ft{text-align:center;padding:20px;color:#8b949e;font-size:12px;margin-top:8px;border-top:1px solid #eaeef2}
 .hint-txt{font-size:12px;color:#57606a;margin-top:4px}
+.fmt-help{margin-top:6px;border:1px solid #d0d7de;border-radius:6px;background:#f6f8fa;padding:7px 11px;font-size:12px;color:#57606a}
+.fmt-help summary{cursor:pointer;font-weight:600;color:#0969da;user-select:none}
+.fmt-help summary:hover{text-decoration:underline}
+.fmt-help-body{margin-top:8px;padding-top:8px;border-top:1px solid #d0d7de;line-height:1.55}
+.fmt-help-body ul{margin:6px 0 8px 18px}
+.fmt-help-body li{margin-bottom:3px}
+.fmt-help-body code{background:#eaeef2;padding:1px 5px;border-radius:4px;font-size:11px;color:#24292f}
 @media(max-width:640px){.hdr{height:auto;flex-direction:column;align-items:flex-start;padding:10px 16px;gap:8px}.hnav{flex-wrap:wrap}.sg{grid-template-columns:1fr 1fr}.row{flex-direction:column}}
 </style>
 </head>
 <body>
 
-{# ════ LOGIN ═══════════════════════════════════════════════════════════════ #}
+{# ════ LOGIN / FIRST-RUN SETUP ═════════════════════════════════════════════ #}
 {% if page == "login" %}
 <div class="lw">
   <div class="lb">
     <div class="llo">
-      <h1>{{ APP_NAME }}</h1><p>Admin Portal</p>
+      <h1>{{ APP_NAME }}</h1>
+      <p>{{ 'First-Time Admin Setup' if needs_setup else 'Admin Portal' }}</p>
     </div>
     {% if error %}<div class="al er">⚠️ {{ error }}</div>{% endif %}
+    {% if needs_setup %}
+    <div class="al inf" style="margin-bottom:16px">🔒 Credentials will be saved locally to <code>.env</code> (<code>chmod 600</code>).</div>
+    <form method="POST" action="/login">
+      <input type="hidden" name="_t" value="{{ csrf }}">
+      <div class="fg"><label>Admin Username</label><input type="text" name="username" value="{{ default_user }}" autofocus required autocomplete="username"></div>
+      <div class="fg"><label>Admin Password</label><input type="password" name="password" required autocomplete="new-password"></div>
+      <div class="fg" style="margin-bottom:20px"><label>Confirm Password</label><input type="password" name="confirm_password" required autocomplete="new-password"></div>
+      <button type="submit" class="btn bp" style="width:100%;justify-content:center;padding:7px">Save to .env &amp; Continue</button>
+    </form>
+    {% else %}
     <form method="POST" action="/login">
       <input type="hidden" name="_t" value="{{ csrf }}">
       <div class="fg"><label>Username</label><input type="text" name="username" autofocus required autocomplete="username"></div>
       <div class="fg" style="margin-bottom:20px"><label>Password</label><input type="password" name="password" required autocomplete="current-password"></div>
       <button type="submit" class="btn bp" style="width:100%;justify-content:center;padding:7px">Sign in</button>
     </form>
+    {% endif %}
   </div>
 </div>
 
@@ -668,10 +925,40 @@ tr:last-child td{border-bottom:none}tr:hover td{background:#f6f8fa}
         <div class="fg"><label>Feed URL <span style="color:#cf222e">*</span></label><input type="url" name="url" placeholder="https://example.com/rss.xml" required></div>
         <div class="fg"><label>Display Name <span class="h">(optional)</span></label><input type="text" name="name" placeholder="My Blog"></div>
       </div>
+      <div class="row" style="margin-top:4px">
+        <div class="fg" style="flex:3">
+          <label>Hashtags <span class="h">comma-separated, without # (inserted by (HASHTAGS))</span></label>
+          <input type="text" name="hashtags" placeholder="python, news, opensource">
+        </div>
+        <div class="fg" style="flex:1;min-width:130px">
+          <label>Post Limit <span class="h">(per run)</span></label>
+          <input type="number" name="post_limit" min="1" max="50" value="{{ DEFAULT_POST_LIMIT }}" required>
+        </div>
+      </div>
       <div class="fg" style="margin-top:4px">
-        <label>Hashtags <span class="h">comma-separated, without #</span></label>
-        <input type="text" name="hashtags" placeholder="python, news, opensource">
-        <p class="hint-txt">Added to every post from this feed. #RSS and #xsukaxRSS are always included.</p>
+        <label>Message Format <span class="h">variables: (TITLE), (LINK), (SUMMARY), (FEEDTAGS), (HASHTAGS), (IMAGE)</span></label>
+        <textarea name="message_format" rows="5" placeholder="(TITLE)&#10;&#10;(LINK)&#10;&#10;(FEEDTAGS) (HASHTAGS)&#10;&#10;(SUMMARY)">{{ DEFAULT_MSG_FORMAT }}</textarea>
+        <details class="fmt-help">
+          <summary>ℹ️ Format of the message &amp; placeholder variables</summary>
+          <div class="fmt-help-body">
+            <p>Use placeholder variables: <code>(TITLE)</code>, <code>(LINK)</code>, <code>(IMAGE)</code>, <code>(SUMMARY)</code>, <code>(FEEDTAGS)</code>, <code>(HASHTAGS)</code></p>
+            <ul>
+              <li><code>(TITLE)</code> is the <code>&lt;title&gt;</code> tag.</li>
+              <li><code>(LINK)</code> is the permalink in the item. Usually <code>&lt;link&gt;</code> or <code>&lt;guid&gt;</code>.</li>
+              <li><code>(SUMMARY)</code> contains the first sentences from <code>&lt;description&gt;</code> or <code>&lt;content:encoded&gt;</code>.</li>
+              <li><code>(FEEDTAGS)</code> are the strings in each <code>&lt;category&gt;</code> tag, converted to comma-separated hashtags. <code>"Personal"</code>, <code>"Stuff I like"</code> becomes <code>#Personal, #StuffILike</code>. Numeric-only (<code>"123"</code>) strings are ignored for lack of Mastodon support. Any character that is not a letter or a number (including spaces) gets removed, and then each word is capitalized like PascalCase.</li>
+              <li><code>(HASHTAGS)</code> inserts the custom hashtags configured in the Hashtags field above.</li>
+              <li><code>(IMAGE)</code> will upload the picture for that item. Usually at <code>&lt;image&gt;</code> or <code>&lt;itunes:image&gt;</code> — alternatively, it will try with the first picture inside the HTML of the description, if there is one.</li>
+              <li>You can use line breaks and emojis, but no HTML.</li>
+            </ul>
+            <p><strong>Examples:</strong></p>
+            <ul>
+              <li><code>New post! (TITLE) Read more here (LINK)</code></li>
+              <li><code>(IMAGE) (FEEDTAGS) (HASHTAGS)</code></li>
+              <li><code>(TITLE) (SUMMARY) (IMAGE)</code></li>
+            </ul>
+          </div>
+        </details>
       </div>
       {% if all_accounts %}
       <div class="fg">
@@ -681,7 +968,7 @@ tr:last-child td{border-bottom:none}tr:hover td{background:#f6f8fa}
           <label class="acc-check" id="ck-{{ a.id }}">
             <input type="checkbox" name="accounts" value="{{ a.id }}" onchange="toggleAccCard(this)">
             <div class="acc-check-label">
-              <strong>{{ a.account_name }}</strong>
+              <strong title="{{ a.account_name }}">{{ a.account_name }}</strong>
               <span>{{ a.instance_url|replace('https://','') }}</span>
             </div>
           </label>
@@ -706,50 +993,52 @@ tr:last-child td{border-bottom:none}tr:hover td{background:#f6f8fa}
     <p>No feeds yet. Add an RSS or Atom URL above.</p>
   </div>
   {% else %}
-  <table>
-    <thead><tr><th>Feed</th><th>Hashtags</th><th>Accounts</th><th>Status</th><th>Posted</th><th>Last Fetch</th><th>Actions</th></tr></thead>
-    <tbody>
-    {% for f in feeds %}
-    <tr>
-      <td>
-        <div style="font-weight:600;font-size:13px">{{ f.name }}</div>
-        <a href="{{ f.url }}" target="_blank" style="font-family:monospace;font-size:11px;color:#57606a;word-break:break-all">{{ f.url[:55] }}{% if f.url|length > 55 %}…{% endif %}</a>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>Feed</th><th>Hashtags</th><th>Accounts</th><th>Status</th><th>Posted</th><th>Last Fetch</th><th>Actions</th></tr></thead>
+      <tbody>
+      {% for f in feeds %}
+      <tr>
+      <td style="max-width:220px">
+          <div style="font-weight:600;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="{{ f.name }}">{{ f.name }}</div>
+          <a href="{{ f.url }}" target="_blank" title="{{ f.url }}" style="display:block;font-family:monospace;font-size:11px;color:#57606a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{ f.url }}</a>
       </td>
       <td>
-        {% if f.hashtags %}
+          {% if f.hashtags %}
           {% for t in f.hashtags.split(',') %}{% if t.strip() %}
           <span class="tag-pill">#{{ t.strip().lstrip('#') }}</span>
           {% endif %}{% endfor %}
-        {% else %}<span style="color:#8b949e;font-size:12px">—</span>{% endif %}
+          {% else %}<span style="color:#8b949e;font-size:12px">—</span>{% endif %}
       </td>
       <td>
-        {% if f.linked_accounts %}
+          {% if f.linked_accounts %}
           {% for a in f.linked_accounts %}
           <div style="font-size:11px;white-space:nowrap">
-            <span class="b bb" style="margin-bottom:2px">{{ a.account_name }}</span>
+              <span class="b bb" style="margin-bottom:2px">{{ a.account_name }}</span>
           </div>
           {% endfor %}
-        {% else %}<span class="b br">⚠ None</span>{% endif %}
+          {% else %}<span class="b br">⚠ None</span>{% endif %}
       </td>
       <td>
-        {% if not f.active %}<span class="b bgy">⏸ Paused</span>
-        {% elif f.last_status == 'ok' %}<span class="b bg">✓ OK</span>
-        {% elif f.last_status == 'error' %}<span class="b br">✗ Error</span>
-        {% else %}<span class="b byw">○ Pending</span>{% endif %}
+          {% if not f.active %}<span class="b bgy">⏸ Paused</span>
+          {% elif f.last_status == 'ok' %}<span class="b bg">✓ OK</span>
+          {% elif f.last_status == 'error' %}<span class="b br">✗ Error</span>
+          {% else %}<span class="b byw">○ Pending</span>{% endif %}
       </td>
       <td><span class="b bp2">📤 {{ f.post_count }}</span></td>
       <td style="font-size:12px;color:#57606a;white-space:nowrap">{{ f.last_fetched_at or '—' }}</td>
       <td>
-        <div style="display:flex;gap:4px;flex-wrap:wrap">
+          <div style="display:flex;gap:4px;flex-wrap:wrap">
           <a href="/feeds/edit/{{ f.id }}" class="btn bs sm">✏ Edit</a>
           <a href="/feeds/toggle/{{ f.id }}" class="btn bs sm">{{ '▶' if not f.active else '⏸' }}</a>
           <a href="/feeds/delete/{{ f.id }}" class="btn bd sm" onclick="return confirm('Delete this feed?')">✕</a>
-        </div>
+          </div>
       </td>
-    </tr>
-    {% endfor %}
-    </tbody>
-  </table>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
   {% endif %}
 </div>
 
@@ -768,10 +1057,40 @@ tr:last-child td{border-bottom:none}tr:hover td{background:#f6f8fa}
         <div class="fg"><label>Display Name</label><input type="text" name="name" value="{{ feed_obj.name }}" required></div>
         <div class="fg"><label>Feed URL</label><input type="url" name="url" value="{{ feed_obj.url }}" required></div>
       </div>
-      <div class="fg">
-        <label>Hashtags <span class="h">comma-separated, without #</span></label>
-        <input type="text" name="hashtags" value="{{ feed_obj.hashtags }}" placeholder="python, news, tech">
-        <p class="hint-txt">#RSS and #xsukaxRSS are always included automatically.</p>
+      <div class="row" style="margin-top:4px">
+        <div class="fg" style="flex:3">
+          <label>Hashtags <span class="h">comma-separated, without # symbol, inserted with the <code>(HASHTAGS)</code> variable</span></label>
+          <input type="text" name="hashtags" value="{{ feed_obj.hashtags or '' }}" placeholder="python, news, tech">
+        </div>
+        <div class="fg" style="flex:1;min-width:130px">
+          <label>Post Limit <span class="h">(per run)</span></label>
+          <input type="number" name="post_limit" min="1" max="50" value="{{ feed_obj.post_limit or DEFAULT_POST_LIMIT }}" required>
+        </div>
+      </div>
+      <div class="fg" style="margin-top:4px">
+        <label>Message Format <span class="h"> variables: <code>(TITLE)</code>, <code>(LINK)</code>, <code>(IMAGE)</code>, <code>(SUMMARY)</code>, <code>(FEEDTAGS)</code>, <code>(HASHTAGS)</code></span></label>
+        <textarea name="message_format" rows="9" placeholder="(TITLE)&#10;&#10;(LINK)&#10;&#10;(FEEDTAGS) (HASHTAGS)&#10;&#10;(SUMMARY)">{{ feed_obj.message_format or DEFAULT_MSG_FORMAT }}</textarea>
+        <details class="fmt-help">
+          <summary>ℹ️ How to use placeholder variables</summary>
+          <div class="fmt-help-body">
+            <p>Use placeholder variables: <code>(TITLE)</code>, <code>(LINK)</code>, <code>(IMAGE)</code>, <code>(SUMMARY)</code>, <code>(FEEDTAGS)</code>, <code>(HASHTAGS)</code></p>
+            <ul>
+              <li><code>(TITLE)</code> is the <code>&lt;title&gt;</code> tag.</li>
+              <li><code>(LINK)</code> is the permalink in the item. Usually <code>&lt;link&gt;</code> or <code>&lt;guid&gt;</code>.</li>
+              <li><code>(SUMMARY)</code> contains the first sentences from <code>&lt;description&gt;</code> or <code>&lt;content:encoded&gt;</code>, automatically shortened so the overall post stays under 500 characters.</li>
+              <li><code>(FEEDTAGS)</code> are the strings in each <code>&lt;category&gt;</code> tag, converted to comma-separated hashtags. <code>"Personal"</code>, <code>"Stuff I like"</code> becomes <code>#Personal, #StuffILike</code>. Numeric-only (<code>"123"</code>) strings are ignored for lack of Mastodon support. Any character that is not a letter or a number (including spaces) gets removed, and then each word is capitalized like PascalCase.</li>
+              <li><code>(HASHTAGS)</code> inserts the custom hashtags configured in the Hashtags field above.</li>
+              <li><code>(IMAGE)</code> will upload the picture for that item. Usually at <code>&lt;image&gt;</code> or <code>&lt;itunes:image&gt;</code> — alternatively, it will try with the first picture inside the HTML of the description, if there is one.</li>
+              <li>You can use line breaks and emojis, but no HTML.</li>
+            </ul>
+            <p><strong>Examples:</strong></p>
+            <ul>
+              <li><code>New post! (TITLE) Read more here (LINK)</code></li>
+              <li><code>(IMAGE) (FEEDTAGS) (HASHTAGS)</code></li>
+              <li><code>(TITLE) (SUMMARY) (IMAGE)</code></li>
+            </ul>
+          </div>
+        </details>
       </div>
       <div class="fg">
         <label>Post to Accounts</label>
@@ -783,7 +1102,7 @@ tr:last-child td{border-bottom:none}tr:hover td{background:#f6f8fa}
                    {{ 'checked' if a.id in feed_account_ids else '' }}
                    onchange="toggleAccCard(this)">
             <div class="acc-check-label">
-              <strong>{{ a.account_name }}</strong>
+              <strong title="{{ a.account_name }}">{{ a.account_name }}</strong>
               <span>{{ a.instance_url|replace('https://','') }}</span>
             </div>
           </label>
@@ -812,7 +1131,7 @@ tr:last-child td{border-bottom:none}tr:hover td{background:#f6f8fa}
     <form method="POST" action="/accounts/connect">
       <input type="hidden" name="_t" value="{{ csrf }}">
       <div class="row">
-        <div class="fg"><label>Mastodon Instance URL</label><input type="url" name="instance" placeholder="https://mastodon.social" required></div>
+        <div class="fg"><label>Mastodon Instance URL</label><input type="text" name="instance" placeholder="mastodon.social" required></div>
         <div style="padding-top:18px"><button type="submit" class="btn bm">🐘 Authorize</button></div>
       </div>
     </form>
@@ -831,14 +1150,20 @@ tr:last-child td{border-bottom:none}tr:hover td{background:#f6f8fa}
     <div class="acc-card">
       <div class="acc-av">🐘</div>
       <div class="acc-info">
-        <strong>{{ a.account_name }}</strong>
+        <strong title="{{ a.account_name }}">{{ a.account_name }}</strong>
         <span>{{ a.instance_url }}</span>
         <div class="acc-stat">
           <span class="b bgy" style="margin-right:4px">📤 {{ a.feed_count }} feed{{ 's' if a.feed_count != 1 else '' }}</span>
           <span class="b bp2">✓ {{ a.post_count }} posted</span>
         </div>
       </div>
-      <div style="display:flex;gap:6px;align-items:center;flex-shrink:0">
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;flex-shrink:0">
+        <form method="POST" action="/accounts/limit/{{ a.id }}" style="display:flex;align-items:center;gap:4px">
+          <input type="hidden" name="_t" value="{{ csrf }}">
+          <label style="margin:0;font-size:11px;color:#57606a;font-weight:500">Max/run:</label>
+          <input type="number" name="post_limit" min="1" max="50" value="{{ a.post_limit or DEFAULT_POST_LIMIT }}" style="width:62px;padding:3px 6px;font-size:12px">
+          <button type="submit" class="btn bs sm">Save</button>
+        </form>
         {% if a.account_url %}<a href="{{ a.account_url }}" target="_blank" class="btn bs sm">Profile ↗</a>{% endif %}
         <a href="/accounts/disconnect/{{ a.id }}" class="btn bd sm"
            onclick="return confirm('Disconnect {{ a.account_name }}? All feed links for this account will be removed.')">Disconnect</a>
@@ -872,32 +1197,34 @@ tr:last-child td{border-bottom:none}tr:hover td{background:#f6f8fa}
     <p>No runs recorded yet.</p>
   </div>
   {% else %}
-  <table>
-    <thead><tr><th>Date & Time</th><th>Trigger</th><th>Posted</th><th>Errors</th><th>Duration</th><th>Detail</th></tr></thead>
-    <tbody>
-    {% for r in run_logs %}
-    <tr>
-      <td style="white-space:nowrap;font-size:13px">{{ r.ran_at }}</td>
-      <td><span class="b {{ 'borg' if r.triggered=='manual' else 'bb' }}">{{ r.triggered }}</span></td>
-      <td><span class="b {{ 'bg' if r.posted > 0 else 'bgy' }}">✓ {{ r.posted }}</span></td>
-      <td>{% if r.errors %}<span class="b br">✗ {{ r.errors }}</span>{% else %}<span style="color:#57606a">—</span>{% endif %}</td>
-      <td style="font-size:12px;color:#57606a">{{ r.duration_ms }}ms</td>
-      <td>
-        {% if r.summary %}
-        <details>
-          <summary style="cursor:pointer;font-size:12px;color:#0969da">View</summary>
-          <div style="margin-top:6px;border:1px solid #d0d7de;border-radius:6px;padding:6px 10px;max-height:140px;overflow-y:auto">
-            {% for ln in r.summary.split('\n') %}{% if ln.strip() %}
-            <div class="ll {{ 'ok' if ln.startswith('✓') else 'er' if ln.startswith('✗') else 'wn' }}">{{ ln }}</div>
-            {% endif %}{% endfor %}
-          </div>
-        </details>
-        {% else %}<span style="color:#57606a;font-size:12px">—</span>{% endif %}
-      </td>
-    </tr>
-    {% endfor %}
-    </tbody>
-  </table>
+  <div class="tbl-wrap">
+    <table>
+        <thead><tr><th>Date & Time</th><th>Trigger</th><th>Posted</th><th>Errors</th><th>Duration</th><th>Detail</th></tr></thead>
+        <tbody>
+        {% for r in run_logs %}
+        <tr>
+        <td style="white-space:nowrap;font-size:13px">{{ r.ran_at }}</td>
+        <td><span class="b {{ 'borg' if r.triggered=='manual' else 'bb' }}">{{ r.triggered }}</span></td>
+        <td><span class="b {{ 'bg' if r.posted > 0 else 'bgy' }}">✓ {{ r.posted }}</span></td>
+        <td>{% if r.errors %}<span class="b br">✗ {{ r.errors }}</span>{% else %}<span style="color:#57606a">—</span>{% endif %}</td>
+        <td style="font-size:12px;color:#57606a">{{ r.duration_ms }}ms</td>
+        <td>
+            {% if r.summary %}
+            <details>
+            <summary style="cursor:pointer;font-size:12px;color:#0969da">View</summary>
+            <div style="margin-top:6px;border:1px solid #d0d7de;border-radius:6px;padding:6px 10px;max-height:140px;overflow-y:auto">
+                {% for ln in r.summary.split('\n') %}{% if ln.strip() %}
+                <div class="ll {{ 'ok' if ln.startswith('✓') else 'er' if ln.startswith('✗') else 'wn' }}">{{ ln }}</div>
+                {% endif %}{% endfor %}
+            </div>
+            </details>
+            {% else %}<span style="color:#57606a;font-size:12px">—</span>{% endif %}
+        </td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+  </div>
   {% endif %}
 </div>
 {% endif %}
@@ -989,7 +1316,8 @@ def render(page: str, **extra):
 
     ctx = dict(
         page=page, APP_NAME=APP_NAME, APP_VERSION=APP_VERSION,
-        RSS_INTERVAL_MINS=RSS_INTERVAL_MINS, API_DELAY=API_DELAY, POST_LIMIT=POST_LIMIT,
+        DEFAULT_MSG_FORMAT=DEFAULT_MSG_FORMAT,
+        RSS_INTERVAL_MINS=RSS_INTERVAL_MINS, API_DELAY=API_DELAY, DEFAULT_POST_LIMIT=DEFAULT_POST_LIMIT,
         feed_count=feed_count, active_feeds=active_fds,
         total_accounts=total_accs, mc_connected=total_accs > 0,
         posted_total=posted_tot, run_count=run_count,
@@ -1011,28 +1339,48 @@ def render(page: str, **extra):
 
 # ─── Auth ─────────────────────────────────────────────────────────────────────
 
-@app.route("/login", methods=["GET","POST"])
+@app.route("/login", methods=["GET", "POST"])
 def login():
     if session.get("admin"):
         return redirect(url_for("dashboard"))
+
+    needs_setup = not bool(ADMIN_PASSWORD)
     error = None
+
     if request.method == "POST":
         if not ok_csrf():
             error = "Security token mismatch."
-        elif (secrets.compare_digest(request.form.get("username",""), ADMIN_USERNAME) and
-              secrets.compare_digest(request.form.get("password",""), ADMIN_PASSWORD)):
-            session.clear()
-            session["admin"] = True
-            session.permanent = True
-            return redirect(url_for("dashboard"))
+        elif needs_setup:
+            u  = request.form.get("username", "").strip()
+            p1 = request.form.get("password", "")
+            p2 = request.form.get("confirm_password", "")
+            if not u or not p1:
+                error = "Username and password are required."
+            elif p1 != p2:
+                error = "Passwords do not match."
+            else:
+                save_admin_env(u, p1)
+                session.clear()
+                session["admin"] = True
+                session.permanent = True
+                flash("Admin credentials saved to .env.")
+                return redirect(url_for("dashboard"))
         else:
+            if (secrets.compare_digest(request.form.get("username", ""), ADMIN_USERNAME) and
+                secrets.compare_digest(request.form.get("password", ""), ADMIN_PASSWORD)):
+                session.clear()
+                session["admin"] = True
+                session.permanent = True
+                return redirect(url_for("dashboard"))
             error = "Invalid credentials."
+
     return render_template_string(
         TEMPLATE, page="login", APP_NAME=APP_NAME, APP_VERSION=APP_VERSION,
-        error=error, csrf=get_csrf(), flash_msg="", flash_type="ok",
+        error=error, needs_setup=needs_setup, default_user=ADMIN_USERNAME,
+        csrf=get_csrf(), flash_msg="", flash_type="ok",
         feed_count=0, active_feeds=0, total_accounts=0, mc_connected=False,
         posted_total=0, run_count=0, RSS_INTERVAL_MINS=RSS_INTERVAL_MINS,
-        API_DELAY=API_DELAY, POST_LIMIT=POST_LIMIT,
+        API_DELAY=API_DELAY, POST_LIMIT=DEFAULT_POST_LIMIT,
         next_run_unix=0, interval_secs=0, pct=0, next_run_str="—",
     )
 
@@ -1102,20 +1450,28 @@ def feeds_add():
         flash("Security error.", "er")
         return redirect(url_for("feeds"))
 
-    url      = request.form.get("url","").strip()
-    name     = request.form.get("name","").strip()
-    hashtags = request.form.get("hashtags","").strip()
+    url      = request.form.get("url", "").strip()
+    name     = request.form.get("name", "").strip()
+    hashtags = request.form.get("hashtags", "").strip()
+    msg_fmt  = request.form.get("message_format", "").strip() or DEFAULT_MSG_FORMAT
     accs     = request.form.getlist("accounts")  # list of account id strings
 
-    if not url.startswith(("http://","https://")):
+    try:
+        post_limit = max(1, int(request.form.get("post_limit") or DEFAULT_POST_LIMIT))
+    except ValueError:
+        post_limit = DEFAULT_POST_LIMIT
+
+    if not url.startswith(("http://", "https://")):
         flash("Invalid feed URL.", "er")
         return redirect(url_for("feeds"))
 
     db = get_db()
     try:
         from urllib.parse import urlparse as _up
-        db.execute("INSERT INTO feeds (url,name,hashtags) VALUES(?,?,?)",
-                   (url, name or (_up(url).hostname or url), hashtags))
+        db.execute(
+            "INSERT INTO feeds (url,name,hashtags,message_format,post_limit) VALUES(?,?,?,?,?)",
+            (url, name or (_up(url).hostname or url), hashtags, msg_fmt, post_limit),
+        )
         db.commit()
         fid = db.execute("SELECT id FROM feeds WHERE url=?", (url,)).fetchone()["id"]
         for aid in accs:
@@ -1131,7 +1487,7 @@ def feeds_add():
     return redirect(url_for("feeds"))
 
 
-@app.route("/feeds/edit/<int:fid>", methods=["GET","POST"])
+@app.route("/feeds/edit/<int:fid>", methods=["GET", "POST"])
 @admin_required
 def feeds_edit(fid: int):
     db = get_db()
@@ -1145,16 +1501,24 @@ def feeds_edit(fid: int):
         if not ok_csrf():
             flash("Security error.", "er")
             return redirect(url_for("feeds"))
-        name     = request.form.get("name","").strip()
-        url      = request.form.get("url","").strip()
-        hashtags = request.form.get("hashtags","").strip()
+        name     = request.form.get("name", "").strip()
+        url      = request.form.get("url", "").strip()
+        hashtags = request.form.get("hashtags", "").strip()
+        msg_fmt  = request.form.get("message_format", "").strip() or DEFAULT_MSG_FORMAT
         accs     = request.form.getlist("accounts")
 
-        if not url.startswith(("http://","https://")):
+        try:
+            post_limit = max(1, int(request.form.get("post_limit") or DEFAULT_POST_LIMIT))
+        except ValueError:
+            post_limit = DEFAULT_POST_LIMIT
+
+        if not url.startswith(("http://", "https://")):
             flash("Invalid URL.", "er")
         else:
-            db.execute("UPDATE feeds SET name=?,url=?,hashtags=? WHERE id=?",
-                       (name, url, hashtags, fid))
+            db.execute(
+                "UPDATE feeds SET name=?,url=?,hashtags=?,message_format=?,post_limit=? WHERE id=?",
+                (name, url, hashtags, msg_fmt, post_limit, fid),
+            )
             db.execute("DELETE FROM feed_accounts WHERE feed_id=?", (fid,))
             for aid in accs:
                 try:
@@ -1172,7 +1536,6 @@ def feeds_edit(fid: int):
         "SELECT * FROM mastodon_accounts WHERE access_token!='' ORDER BY id"
     ).fetchall()]
     return render("feeds_edit", feed_obj=fo, all_accounts=accs, feed_account_ids=cur_ids)
-
 
 @app.route("/feeds/toggle/<int:fid>")
 @admin_required
@@ -1219,16 +1582,18 @@ def accounts_connect():
         flash("Security error.", "er")
         return redirect(url_for("accounts_page"))
 
-    instance = request.form.get("instance","").strip().rstrip("/")
-    if not instance.startswith(("http://","https://")):
+    instance = request.form.get("instance", "").strip().rstrip("/")
+    if not instance:
         flash("Invalid instance URL.", "er")
         return redirect(url_for("accounts_page"))
+    if not instance.startswith(("http://", "https://")):
+        instance = f"https://{instance}"
 
     try:
         resp     = requests.post(f"{instance}/api/v1/apps", data={
             "client_name":   MASTODON_APP_NAME,
             "redirect_uris": url_for("oauth_callback", _external=True),
-            "scopes":        "write:statuses read:accounts",
+            "scopes":        "write:statuses write:media read:accounts",
             "website":       url_for("dashboard", _external=True),
         }, timeout=15)
         app_data = resp.json()
@@ -1251,7 +1616,7 @@ def accounts_connect():
         "client_id":     app_data["client_id"],
         "redirect_uri":  url_for("oauth_callback", _external=True),
         "response_type": "code",
-        "scope":         "write:statuses read:accounts",
+        "scope":         "write:statuses write:media read:accounts",
         "state":         state,
     })
     return redirect(auth_url)
@@ -1280,7 +1645,7 @@ def oauth_callback():
             "redirect_uri":  url_for("oauth_callback", _external=True),
             "grant_type":    "authorization_code",
             "code":          code,
-            "scope":         "write:statuses read:accounts",
+            "scope":         "write:statuses write:media read:accounts",
         }, timeout=15).json()
     except Exception as exc:
         flash(f"Token exchange failed: {exc}", "er")
@@ -1346,6 +1711,21 @@ def accounts_disconnect(aid: int):
     flash("Account disconnected.")
     return redirect(url_for("accounts_page"))
 
+@app.route("/accounts/limit/<int:aid>", methods=["POST"])
+@admin_required
+def accounts_limit(aid: int):
+    if not ok_csrf():
+        flash("Security error.", "er")
+        return redirect(url_for("accounts_page"))
+    try:
+        limit = max(1, int(request.form.get("post_limit") or DEFAULT_POST_LIMIT))
+    except ValueError:
+        limit = DEFAULT_POST_LIMIT
+    db = get_db()
+    db.execute("UPDATE mastodon_accounts SET post_limit=? WHERE id=?", (limit, aid))
+    db.commit()
+    flash("Account post limit updated.")
+    return redirect(url_for("accounts_page"))
 
 # ─── Manual run ───────────────────────────────────────────────────────────────
 
@@ -1386,7 +1766,8 @@ def main():
     app.secret_key = get_or_create_secret()
     start_scheduler()
     logger.info("Starting %s v%s  →  http://%s:%d", APP_NAME, APP_VERSION, WEB_HOST, WEB_PORT)
-    logger.info("Login: %s / %s", ADMIN_USERNAME, ADMIN_PASSWORD)
+    # logger.info("Login: %s / %s", ADMIN_USERNAME, ADMIN_PASSWORD)
+    logger.info("Admin credentials loaded from configuration (hidden)")
     app.run(host=WEB_HOST, port=WEB_PORT, debug=False, use_reloader=False)
 
 
