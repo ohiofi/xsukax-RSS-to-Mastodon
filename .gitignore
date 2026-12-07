@@ -4,3 +4,9 @@ rss_mastodon.db-shm
 rss_mastodon.db-wal
 *.log
 .DS_Store
+# Ignore virtual environments at any level
+**/venv/
+**/.venv/
+**/env/
+**/ENV/
+.env
