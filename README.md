@@ -1,6 +1,6 @@
 # xsukax RSS to Mastodon
 
-> **Multi-Instance Edition (`ohiofi` Fork)** — Automatically cross-post RSS/Atom feeds to one or more Mastodon accounts, with per-feed Mastofeed-style message templates, CamelCase category hashtags, automatic image attachments, per-account/per-feed round-robin post limits, and a live scheduler countdown. All packaged in a **single Python file**.
+> **Multi-Instance Edition (`ohiofi` Fork)** — Automatically cross-post RSS/Atom feeds to one or more Mastodon accounts, with per-feed Mastofeed-style message templates, PascalCase category hashtags, automatic image attachments, per-account/per-feed round-robin post limits, and a live scheduler countdown. All packaged in a **single Python file**.
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-blue)](https://www.python.org/)
@@ -82,7 +82,7 @@ All RSS feed content is passed through `html.unescape()` and an HTML-tag-strippi
 - **Single-file deployment** — the entire application is `xrss2mas.py`. No build step, no asset pipeline, no template directory.
 - **Multi-instance, multi-account** — connect accounts on Mastodon.social, Fosstodon, your private instance, or all three simultaneously.
 - **Flexible feed-to-account mapping** — one feed can publish to many accounts; one account can receive from many feeds. Many-to-many, fully configurable.
-- **Per-feed Mastofeed-style templates & hashtags** — customize each feed's post layout with `(TITLE)`, `(LINK)`, `(SUMMARY)` (auto-trimmed to keep posts ≤ 500 characters), `(FEEDTAGS)` (CamelCase `<category>` tags), `(HASHTAGS)` (manual tags, deduplicated case-insensitively with `(FEEDTAGS)`), and `(IMAGE)`.
+- **Per-feed Mastofeed-style templates & hashtags** — customize each feed's post layout with `(TITLE)`, `(LINK)`, `(SUMMARY)` (auto-trimmed to keep posts ≤ 500 characters), `(FEEDTAGS)` (PascalCase `<category>` tags), `(HASHTAGS)` (manual tags, deduplicated case-insensitively with `(FEEDTAGS)`), and `(IMAGE)`.
 - **Automatic media extraction & upload** — extracts images from `<itunes:image>`, `<image>`, `<media:content>`, `<media:thumbnail>`, image enclosures, or the first HTML `<img>` tag and attaches them via `POST /api/v2/media`.
 - **WAF-compatible feed fetching** — fetches feeds via `requests` with standard browser `User-Agent` and `Accept` headers and a 15-second timeout to avoid CloudFront/WAF `403` blocks and hung runs.
 - **Deduplication** — the `posted_items` table records every `(feed_id, account_id, item_guid)` triplet. Items are never re-posted, even across manual and scheduled runs.
