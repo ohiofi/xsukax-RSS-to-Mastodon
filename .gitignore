@@ -1,0 +1,6 @@
+*.db
+*.bak
+rss_mastodon.db-shm
+rss_mastodon.db-wal
+*.log
+.DS_Store
