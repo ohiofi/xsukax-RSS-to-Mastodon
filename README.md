@@ -1,10 +1,10 @@
 # xsukax RSS to Mastodon
 
-> **Multi-Instance Edition** — Automatically cross-post RSS/Atom feeds to one or more Mastodon accounts, with per-feed hashtags, a live scheduler countdown, and a clean web-based admin panel. All packaged in a **single Python file**.
+> **Multi-Instance Edition (`ohiofi` Fork)** — Automatically cross-post RSS/Atom feeds to one or more Mastodon accounts, with per-feed Mastofeed-style message templates, CamelCase category hashtags, automatic image attachments, per-account/per-feed round-robin post limits, and a live scheduler countdown. All packaged in a **single Python file**.
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-blue)](https://www.python.org/)
-[![Version](https://img.shields.io/badge/version-2.0.0-green)]()
+[![Version](https://img.shields.io/badge/version-2.1.0--ohiofi-green)]()
 
 ---
 
@@ -32,7 +32,8 @@ Key capabilities at a glance:
 
 - Connect **multiple Mastodon accounts** across different instances from a single dashboard.
 - Map any number of RSS/Atom feeds to one or more accounts simultaneously.
-- Attach **custom hashtags** to each feed independently.
+- Customize **per-feed message templates** using `(TITLE)`, `(LINK)`, `(SUMMARY)`, `(FEEDTAGS)`, `(HASHTAGS)`, and `(IMAGE)` variables.
+- Cap throughput per feed and per account (`Max/run`) with **round-robin rotation** across linked feeds.
 - Monitor scheduler activity through a **live countdown timer** and detailed run log.
 - Trigger feed processing **manually** at any time alongside the automatic schedule.
 
@@ -44,27 +45,20 @@ Self-hosting is the foundation of this project's security model. Your credential
 
 ### OAuth 2.0 Authorization Flow
 
-The application integrates with Mastodon exclusively via the **standard OAuth 2.0 authorization code flow**. It registers a dedicated application entry on each Mastodon instance, requests only the minimal scopes required (`write:statuses` and `read:accounts`), and stores the resulting access token locally. Your Mastodon password is never entered into or stored by this application.
+The application integrates with Mastodon exclusively via the **standard OAuth 2.0 authorization code flow**. It registers a dedicated application entry on each Mastodon instance, requests only the minimal scopes required (`write:statuses`, `write:media`, and `read:accounts`), and stores the resulting access token locally. Your Mastodon password is never entered into or stored by this application.
 
-### CSRF Protection on All Mutating Routes
+### First-Run `.env` Admin Setup & Authentication-Gated Panel
 
-Every state-changing form submission (adding feeds, connecting accounts, editing settings) is protected by a **server-side CSRF token** stored in the session and validated using `secrets.compare_digest()` — a constant-time comparison that prevents timing-based token inference attacks.
-
-### Cryptographically Secure Session Keys
-
-On first launch, the Flask session secret key is generated using `secrets.token_hex(32)` — a 256-bit cryptographically random value from the OS entropy pool — and persisted in the local SQLite database. This ensures sessions remain secure and consistent across restarts without manual configuration.
-
-### Authentication-Gated Admin Panel
-
-All administrative routes are protected by the `@admin_required` decorator. Unauthenticated requests are redirected to the login page unconditionally. Session state is checked on every request, not cached at startup.
+On first launch, if `ADMIN_PASSWORD` is unset, `/login` presents a first-time setup form that writes `ADMIN_USERNAME` and `ADMIN_PASSWORD` locally to `.env` with `0600` file permissions rather than storing plaintext credentials in `xrss2mas.py`. All administrative routes are protected by the `@admin_required` decorator, and session state is checked on every request.
 
 ### Minimal Mastodon API Surface
 
-The application requests only two OAuth scopes:
+The application requests only three OAuth scopes:
 
 | Scope | Purpose |
-|---|---|
+|-------|---------|
 | `write:statuses` | Post new statuses on your behalf |
+| `write:media` | Upload extracted feed images when `(IMAGE)` is used in a template |
 | `read:accounts` | Verify account credentials after OAuth |
 
 No access to followers, messages, blocks, or any other account data is requested or stored.
@@ -88,15 +82,15 @@ All RSS feed content is passed through `html.unescape()` and an HTML-tag-strippi
 - **Single-file deployment** — the entire application is `xrss2mas.py`. No build step, no asset pipeline, no template directory.
 - **Multi-instance, multi-account** — connect accounts on Mastodon.social, Fosstodon, your private instance, or all three simultaneously.
 - **Flexible feed-to-account mapping** — one feed can publish to many accounts; one account can receive from many feeds. Many-to-many, fully configurable.
-- **Per-feed hashtags** — define a comma-separated list of hashtags per feed. They are validated (`\w+` Unicode) and appended automatically alongside `#RSS` and `#xsukaxRSS`.
+- **Per-feed Mastofeed-style templates & hashtags** — customize each feed's post layout with `(TITLE)`, `(LINK)`, `(SUMMARY)` (auto-trimmed to keep posts ≤ 500 characters), `(FEEDTAGS)` (CamelCase `<category>` tags), `(HASHTAGS)` (manual tags, deduplicated case-insensitively with `(FEEDTAGS)`), and `(IMAGE)`.
+- **Automatic media extraction & upload** — extracts images from `<itunes:image>`, `<image>`, `<media:content>`, `<media:thumbnail>`, image enclosures, or the first HTML `<img>` tag and attaches them via `POST /api/v2/media`.
+- **WAF-compatible feed fetching** — fetches feeds via `requests` with standard browser `User-Agent` and `Accept` headers and a 15-second timeout to avoid CloudFront/WAF `403` blocks and hung runs.
 - **Deduplication** — the `posted_items` table records every `(feed_id, account_id, item_guid)` triplet. Items are never re-posted, even across manual and scheduled runs.
-- **Oldest-first posting** — within a single run, new items are posted in chronological order (oldest unseen first) for a coherent timeline on Mastodon.
-- **Configurable rate limiting** — `POST_LIMIT` caps the number of new posts per feed/account pair per run, and `API_DELAY` adds a delay between consecutive Mastodon API calls to respect server rate limits.
+- **Oldest-first posting with round-robin rotation** — within a single run, unseen items are queued oldest-first up to each feed's `post_limit`, then interleaved across linked feeds in round-robin rotation up to each account's `Max/run` cap.
 - **Live scheduler countdown** — the dashboard displays a real-time progress bar and countdown to the next scheduled run, updated via client-side JavaScript without polling the server.
 - **Run log** — every automatic and manual run records the number of posts, skips, errors, duration in milliseconds, and a per-item summary, viewable from the web UI.
 - **Automatic schema migration** — on startup, missing columns are added to existing databases transparently, enabling in-place upgrades from earlier versions.
-- **Zero external dependencies beyond pip** — Flask, APScheduler, feedparser, and Requests are the only third-party packages required.
-
+- **Zero external dependencies beyond pip** — Flask, APScheduler, feedparser, Requests, and python-dotenv are the only third-party packages required.
 ---
 
 ## Installation Instructions
@@ -117,7 +111,7 @@ cd xsukax-RSS-to-Mastodon
 ### Step 2 — Install Dependencies
 
 ```bash
-pip install flask apscheduler feedparser requests
+pip install flask apscheduler feedparser requests python-dotenv
 ```
 
 For isolated environments (recommended for production):
@@ -125,7 +119,7 @@ For isolated environments (recommended for production):
 ```bash
 python -m venv venv
 source venv/bin/activate          # Windows: venv\Scripts\activate
-pip install flask apscheduler feedparser requests
+pip install flask apscheduler feedparser requests python-dotenv
 ```
 
 ### Step 3 — (Optional) Edit Configuration
@@ -133,14 +127,16 @@ pip install flask apscheduler feedparser requests
 Open `xrss2mas.py` and adjust the constants at the top of the file before the first run:
 
 ```python
-ADMIN_USERNAME    = "admin"        # Change this
-ADMIN_PASSWORD    = "admin@123"    # Change this — use a strong password
-RSS_INTERVAL_MINS = 30             # Feed poll interval in minutes
-WEB_HOST          = "0.0.0.0"     # Bind address
-WEB_PORT          = 5000           # HTTP port
-DB_PATH           = "rss_mastodon.db"
-POST_LIMIT        = 5              # Max new posts per feed/account per run
-API_DELAY         = 0.7            # Seconds between Mastodon API calls
+MASTODON_APP_NAME  = "xsukaxRSStoMastodon"
+RSS_INTERVAL_MINS  = 30        # Feed check interval in minutes
+WEB_HOST           = "127.0.0.1"
+WEB_PORT           = 5067
+BASE_DIR           = os.path.dirname(os.path.abspath(__file__))
+DB_PATH            = os.path.join(BASE_DIR, "rss_mastodon.db")
+ENV_FILE           = os.path.join(BASE_DIR, ".env")
+DEFAULT_POST_LIMIT = 5         # Max new posts per feed/account pair per run
+API_DELAY          = 0.7       # Seconds between Mastodon API calls
+DEFAULT_MSG_FORMAT = "(TITLE)\n\n(LINK)\n\n(FEEDTAGS) (HASHTAGS)\n\n(SUMMARY)"
 ```
 
 ### Step 4 — Run the Application
@@ -152,10 +148,10 @@ python xrss2mas.py
 The application will log startup information to stdout and begin listening:
 
 ```
-2025-01-01 12:00:00 [INFO] Starting xsukax RSS to Mastodon v2.0.0  →  http://0.0.0.0:5000
+2026-12-06 12:00:00 [INFO] Starting xsukax RSS to Mastodon v2.1.0-ohiofi  →  http://127.0.0.1:5067
 ```
 
-Open your browser and navigate to `http://localhost:5000`.
+Open your browser and navigate to `http://127.0.0.1:5067`
 
 ### Step 5 — Run as a System Service (Optional, Linux/systemd)
 
@@ -188,19 +184,19 @@ sudo journalctl -u xrss2mas -f
 
 ## Configuration Reference
 
-All configuration is performed by editing the constants block at the top of `xrss2mas.py`. Restart the process to apply changes.
+Admin credentials (`ADMIN_USERNAME` and `ADMIN_PASSWORD`) are configured on first launch and stored in `.env`. All other runtime constants are defined at the top of `xrss2mas.py` (restart to apply changes):
 
 | Constant | Default | Description |
-|---|---|---|
-| `ADMIN_USERNAME` | `"admin"` | Web UI login username |
-| `ADMIN_PASSWORD` | `"admin@123"` | Web UI login password — **change before exposing to a network** |
-| `MASTODON_APP_NAME` | `"xsukax RSS to Mastodon"` | OAuth application name shown on your Mastodon instance |
+|----------|---------|-------------|
+| `MASTODON_APP_NAME` | `"xsukaxRSStoMastodon"` | OAuth application name shown on your Mastodon instance |
 | `RSS_INTERVAL_MINS` | `30` | Minutes between automatic feed checks |
-| `WEB_HOST` | `"0.0.0.0"` | Host to bind the Flask development server |
-| `WEB_PORT` | `5000` | TCP port for the web interface |
-| `DB_PATH` | `"rss_mastodon.db"` | Path to the SQLite database file |
-| `POST_LIMIT` | `5` | Maximum new posts per feed/account pair per run |
+| `WEB_HOST` | `"127.0.0.1"` | Host to bind the Flask server |
+| `WEB_PORT` | `5067` | TCP port for the web interface |
+| `DB_PATH` | `<BASE_DIR>/rss_mastodon.db` | Path to the SQLite database file |
+| `ENV_FILE` | `<BASE_DIR>/.env` | Path to the `.env` file storing admin credentials |
+| `DEFAULT_POST_LIMIT` | `5` | Default maximum new posts per feed/account per run |
 | `API_DELAY` | `0.7` | Delay in seconds between consecutive Mastodon API calls |
+| `DEFAULT_MSG_FORMAT` | `"(TITLE)\n\n(LINK)\n\n(FEEDTAGS) (HASHTAGS)\n\n(SUMMARY)"` | Default status template used when a feed's message format is left blank |
 
 ---
 
@@ -210,22 +206,22 @@ All configuration is performed by editing the constants block at the top of `xrs
 
 ```mermaid
 flowchart TD
-    A([Start xrss2mas.py]) --> B[Initialize SQLite Schema]
+    A([Start xrss2mas.py]) --> B[Initialize SQLite Schema & Migrations]
     B --> C[Start APScheduler Background Thread]
-    C --> D[Flask Web Server Listening on :5000]
+    C --> D[Flask Web Server Listening on :5067]
 
     D --> E{User Action}
-    E -->|Login| F[Admin Session Established]
+    E -->|First Run / Login| F[Save .env & Establish Admin Session]
 
     F --> G[Connect Mastodon Account]
-    G --> G1[Enter Instance URL]
+    G --> G1[Enter Instance URL & Set Max/run]
     G1 --> G2[OAuth Redirect to Mastodon]
     G2 --> G3[User Authorizes App]
     G3 --> G4[Callback: Token Stored in DB]
 
     F --> H[Add RSS Feed]
     H --> H1[Enter Feed URL & Name]
-    H1 --> H2[Assign Hashtags]
+    H1 --> H2[Set Hashtags, Post Limit & Message Format]
     H2 --> H3[Link to Account/s]
     H3 --> H4[Feed Active & Stored in DB]
 
@@ -233,70 +229,82 @@ flowchart TD
     I -->|Automatic — every N minutes| J
     I -->|Manual Run Now| J
 
-    J[Fetch RSS/Atom Feed] --> K[Parse Items with feedparser]
+    J[Fetch Active Feeds Once via requests] --> K[Parse Items with feedparser]
     K --> L{New Items?}
     L -->|No| M[Update last_fetched_at, skip]
-    L -->|Yes| N[Filter Already-Posted GUIDs]
-    N --> O[Apply POST_LIMIT cap]
-    O --> P[Format Toot: title + link + hashtags]
+    L -->|Yes| N[Filter Already-Posted GUIDs per Account]
+    N --> O[Cap per Feed & Interleave Round-Robin up to Account Max/run]
+    O --> P[Format Toot & Upload Image if Enabled]
     P --> Q[POST to Mastodon API]
     Q --> R[Store GUID in posted_items]
     R --> S[Write Run Log Entry]
     S --> I
 ```
 
+
 ### Step-by-Step Workflow
 
-#### 1. Log In
+#### 1. First-Run Setup & Log In
 
-Navigate to `http://localhost:5000` and enter your configured `ADMIN_USERNAME` and `ADMIN_PASSWORD`. A session cookie is set; you will remain logged in until you explicitly log out or the session expires.
+Navigate to `http://127.0.0.1:5067`. On first launch, enter your desired admin username and password to save them to `.env` (`chmod 600`). On subsequent visits, sign in with those credentials.
 
 #### 2. Connect a Mastodon Account
 
-Go to **Accounts → Connect Account**. Enter the full URL of your Mastodon instance (e.g., `https://mastodon.social`). You will be redirected to your Mastodon instance to authorize the application. After approval, you are returned to the Accounts page and the token is stored in the local database.
-
-You may connect accounts on multiple Mastodon instances. Each appears as a separate entry on the Accounts page with its feed count and total posts published.
+Go to **Accounts → Connect New Account**. Enter your Mastodon instance domain or URL (e.g., `mastodon.social`). You will be redirected to your Mastodon instance to authorize `write:statuses`, `write:media`, and `read:accounts`. After approval, you are returned to the Accounts page where you can also configure each account's **Max/run** post cap.
 
 #### 3. Add RSS Feeds
 
 Go to **Feeds → Add Feed**. Provide:
 
 - **Feed URL** — the RSS or Atom URL (e.g., `https://example.com/feed.xml`)
-- **Display Name** — a label shown in posts and the dashboard (e.g., `"Tech News"`)
-- **Hashtags** — comma-separated tags without the `#` symbol (e.g., `technology,opensource`)
-- **Linked Accounts** — select one or more connected Mastodon accounts to receive this feed's posts
+- **Display Name** — a label shown in the dashboard and run logs (e.g., `"Tech News"`)
+- **Hashtags** — comma-separated tags without the `#` symbol (inserted via `(HASHTAGS)`)
+- **Post Limit (per run)** — maximum unseen items queued from this feed per run (defaults to `DEFAULT_POST_LIMIT`)
+- **Message Format** — custom Mastofeed-style template using `(TITLE)`, `(LINK)`, `(SUMMARY)`, `(FEEDTAGS)`, `(HASHTAGS)`, and `(IMAGE)`
+- **Post to Accounts** — select one or more connected Mastodon accounts to receive this feed's posts
 
-Feeds can be activated, deactivated, or deleted at any time from the Feeds list.
+Feeds can be edited, paused/resumed, or deleted at any time from the **Feed List**.
 
 #### 4. Monitor the Scheduler
 
 The **Dashboard** displays:
 
 - A live countdown progress bar to the next scheduled run
-- Summary statistics: total feeds, accounts, posts published, and errors
-- Recent run log entries
+- Summary statistics: active/total feeds, items posted, linked accounts, and scheduler runs
+- The most recent run log summary
 
 To trigger an immediate run without waiting for the interval, click **Run Now**.
 
 #### 5. Review the Run Log
 
-Navigate to **Log** to see a detailed history of every run, including trigger type (auto/manual), posts published, items skipped due to `POST_LIMIT`, errors encountered, duration in milliseconds, and a per-item summary.
+Navigate to **Run Log** to see a detailed history of every run, including trigger type (`auto` or `manual`), posts published, errors encountered, duration in milliseconds, and a per-item summary.
 
 ### Mastodon Status Format
 
-Each published status follows this structure:
+By default (`DEFAULT_MSG_FORMAT`), each published status follows this structure:
 
+```text
+(TITLE)
+
+(LINK)
+
+(FEEDTAGS) (HASHTAGS)
+
+(SUMMARY)
 ```
-📰 <Feed Display Name>
 
-<Article Title>
+Supported template variables:
 
-<Article URL>
+- `(TITLE)` — the item's `<title>` tag.
+- `(LINK)` — the item's permalink (`<link>` or `<guid>`).
+- `(SUMMARY)` — plain-text excerpt from `<description>` or `<content:encoded>`, automatically shortened so the final status stays under 500 characters.
+- `(FEEDTAGS)` — RSS `<category>` tags converted to comma-separated PascalCase hashtags (ignoring pure numeric strings and skipping tags already present in `(HASHTAGS)`).
+- `(HASHTAGS)` — comma-separated custom hashtags configured on the feed.
+- `(IMAGE)` — uploads and attaches the item's image (`<image>`, `<itunes:image>`, `<media:content>`, `<media:thumbnail>`, image enclosure, or first `<img>` in HTML description) without inserting text into the post body.
 
-#RSS #xsukaxRSS #YourCustomTag1 #YourCustomTag2
-```
+### Character Limit
 
-The formatter ensures the final status is always ≤ 500 characters, truncating the title if necessary while preserving the link and hashtags.
+The formatter ensures the final status is always ≤ 500 characters, trimming `(SUMMARY)` first at clean word boundaries to fit the remaining character budget (and falling back to clean truncation of the full post if a template without `(SUMMARY)` still exceeds 500 characters).
 
 ### OAuth Flow Detail
 
@@ -359,7 +367,7 @@ allow_url_fopen = Off
 expose_php = Off
 ```
 
-**Nginx reverse proxy snippet** (to forward traffic to the Flask server on port 5000):
+**Nginx reverse proxy snippet** (to forward traffic to the Flask server on port 5067):
 
 ```nginx
 server {
@@ -367,7 +375,7 @@ server {
     server_name yourdomain.example.com;
 
     location / {
-        proxy_pass         http://127.0.0.1:5000;
+        proxy_pass         http://127.0.0.1:5067;
         proxy_set_header   Host              $host;
         proxy_set_header   X-Real-IP         $remote_addr;
         proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
