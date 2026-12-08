@@ -16,33 +16,62 @@ Access:   http://127.0.0.1:5067
           message templates, separate (FEEDTAGS)/(HASHTAGS) with deduplication, media uploads
           (write:media), per-account/per-feed round-robin post limits, and browser User-Agent
           headers for WAF compatibility.
-@version  2.1.0-ohiofi
+@version  2.1.261207-ohiofi
 @license  GPL-3.0 (https://www.gnu.org/licenses/gpl-3.0.html)
 """
 
+from datetime import datetime
+from functools import wraps
+import html as _html
+import importlib.util as _ilu
+import json
+import calendar
+import logging
 import os
+import re
+import secrets
+import sqlite3
+import sys
+import threading
+import time
+from urllib.parse import urlencode, urlparse
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  CONFIGURATION  ─  Edit and restart to apply
 # ══════════════════════════════════════════════════════════════════════════════
-MASTODON_APP_NAME  = "xsukaxRSStoMastodon"
-RSS_INTERVAL_MINS  = 30        # Feed check interval in minutes
-WEB_HOST           = "127.0.0.1"
-WEB_PORT           = 5067
-BASE_DIR           = os.path.dirname(os.path.abspath(__file__))
-DB_PATH            = os.path.join(BASE_DIR, "rss_mastodon.db")
-ENV_FILE           = os.path.join(BASE_DIR, ".env")
-DEFAULT_POST_LIMIT = 5         # Max new posts per feed/account pair per run
-API_DELAY          = 0.7       # Seconds between Mastodon API calls
-DEFAULT_MSG_FORMAT = "(TITLE)\n\n(LINK)\n\n(FEEDTAGS) (HASHTAGS)\n\n(SUMMARY)"
+MASTODON_APP_NAME    = "xsukaxRSStoMastodon"
+RSS_INTERVAL_MINS    = 30        # Feed check interval in minutes
+WEB_HOST             = "127.0.0.1"
+WEB_PORT             = 5067
+BASE_DIR             = os.path.dirname(os.path.abspath(__file__))
+DB_PATH              = os.path.join(BASE_DIR, "rss_mastodon.db")
+ENV_FILE             = os.path.join(BASE_DIR, ".env")
+DEFAULT_POST_LIMIT   = 5         # Max new posts per feed/account pair per run
+DEFAULT_MAX_FEEDTAGS = 2
+DEFAULT_MAX_AGE_DAYS = 7         # Ignore items older than N days (0 = no limit)
+API_DELAY            = 0.7       # Seconds between Mastodon API calls
+DEFAULT_MSG_FORMAT   = "(TITLE)\n\n(LINK)\n\n(FEEDTAGS) (HASHTAGS)\n\n(SUMMARY)"
 # ══════════════════════════════════════════════════════════════════════════════
 
-import re, sys, time, json, secrets, logging, sqlite3
-import html as _html, threading
+# ─── Dependency guard ─────────────────────────────────────────────────────────
+_missing = [p for p in ("requests","feedparser","flask","apscheduler","dotenv") if not _ilu.find_spec(p)]
+if _missing:
+    sys.exit("Missing: pip install " + " ".join(_missing))
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.interval import IntervalTrigger
 from dotenv import load_dotenv
-from datetime import datetime
-from functools import wraps
-from urllib.parse import urlencode, urlparse
+import feedparser
+from flask import (Flask, g, jsonify, redirect, render_template_string,
+                   request, session, url_for)
+import requests
+
+try:
+    from curl_cffi import requests as _http
+    _USE_CFFI = True
+except ImportError:
+    _http = requests
+    _USE_CFFI = False
 
 # ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 load_dotenv(ENV_FILE)
@@ -72,24 +101,16 @@ def save_admin_env(username: str, password: str) -> None:
     ADMIN_USERNAME = username
     ADMIN_PASSWORD = password
 
-# ─── Dependency guard ─────────────────────────────────────────────────────────
-import importlib.util as _ilu
-_missing = [p for p in ("requests","feedparser","flask","apscheduler","dotenv") if not _ilu.find_spec(p)]
-if _missing:
-    sys.exit("Missing: pip install " + " ".join(_missing))
-
-import requests, feedparser
-from flask import (Flask, render_template_string, request,
-                   session, redirect, url_for, g, jsonify)
-from apscheduler.schedulers.background import BackgroundScheduler
-from apscheduler.triggers.interval import IntervalTrigger
 
 APP_NAME    = "xsukax RSS to Mastodon"
-APP_VERSION = "2.1.0-ohiofi"
+APP_VERSION = "2.1.261207-ohiofi"
 
-logging.basicConfig(level=logging.INFO,
+logging.basicConfig(
+    level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S", handlers=[logging.StreamHandler(sys.stdout)])
+    datefmt="%Y-%m-%d %H:%M:%S",
+    handlers=[logging.StreamHandler(sys.stdout)]
+)
 logger = logging.getLogger("rss_mastodon")
 logging.getLogger("apscheduler").setLevel(logging.WARNING)
 
@@ -109,6 +130,7 @@ CREATE TABLE IF NOT EXISTS mastodon_accounts (
     access_token  TEXT NOT NULL DEFAULT '',
     account_name  TEXT NOT NULL DEFAULT '',
     account_url   TEXT NOT NULL DEFAULT '',
+    post_limit    INTEGER NOT NULL DEFAULT 5,
     created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS feeds (
@@ -117,6 +139,8 @@ CREATE TABLE IF NOT EXISTS feeds (
     name            TEXT NOT NULL DEFAULT '',
     hashtags        TEXT NOT NULL DEFAULT '',
     message_format  TEXT NOT NULL DEFAULT '',
+    post_limit      INTEGER NOT NULL DEFAULT 5,
+    max_feedtags    INTEGER NOT NULL DEFAULT 2,
     active          INTEGER NOT NULL DEFAULT 1,
     last_fetched_at TEXT,
     last_status     TEXT NOT NULL DEFAULT 'pending',
@@ -159,8 +183,9 @@ CREATE TABLE IF NOT EXISTS run_log (
 _MIGRATIONS = [
     ("feeds", "hashtags", "TEXT NOT NULL DEFAULT ''"),
     ("feeds", "message_format", "TEXT NOT NULL DEFAULT ''"),
-    ("feeds", "post_limit", "INTEGER NOT NULL DEFAULT 5"),
-    ("mastodon_accounts", "post_limit", "INTEGER NOT NULL DEFAULT 5"),
+    ("feeds", "post_limit", f"INTEGER NOT NULL DEFAULT {DEFAULT_POST_LIMIT}"),
+    ("feeds", "max_feedtags", f"INTEGER NOT NULL DEFAULT {DEFAULT_MAX_FEEDTAGS}"),
+    ("mastodon_accounts", "post_limit", f"INTEGER NOT NULL DEFAULT {DEFAULT_POST_LIMIT}"),
 ]
 
 BROWSER_HEADERS = {
@@ -203,6 +228,17 @@ def init_schema() -> None:
                 conn.commit()
             except Exception:
                 pass
+        # Seed default preferences if not yet present
+        defaults = {
+            "default_post_limit":   str(DEFAULT_POST_LIMIT),
+            "default_max_feedtags": str(DEFAULT_MAX_FEEDTAGS),
+            "default_max_age_days": str(DEFAULT_MAX_AGE_DAYS),
+            "default_msg_format":   DEFAULT_MSG_FORMAT,
+            "default_hashtags":     "",
+        }
+        for k, v in defaults.items():
+            conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
+        conn.commit()
         # Migrate legacy mastodon_config → mastodon_accounts (one-time)
         try:
             old = conn.execute("SELECT * FROM mastodon_config WHERE id=1").fetchone()
@@ -249,6 +285,16 @@ def get_or_create_secret() -> str:
         cfg_set("flask_secret_key", k)
     return k
 
+def get_pref(conn, key: str, fallback: str) -> str:
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row and row["value"] is not None else fallback
+
+def set_pref(conn, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, str(value)),
+    )
 
 # ── Mastodon account helpers ───────────────────────────────────────────────────
 
@@ -324,7 +370,10 @@ def _extract_categories(e) -> list:
 
 def parse_feed(url: str) -> list:
     try:
-        resp = requests.get(url, headers=BROWSER_HEADERS, timeout=15)
+        if _USE_CFFI:
+            resp = _http.get(url, impersonate="chrome", timeout=15)
+        else:
+            resp = _http.get(url, headers=BROWSER_HEADERS, timeout=15)
         resp.raise_for_status()
         parsed = feedparser.parse(resp.content)
         items  = []
@@ -344,26 +393,29 @@ def parse_feed(url: str) -> list:
             image_url  = _extract_image_url(e, raw_desc)
             categories = _extract_categories(e)
 
+            pub_struct = getattr(e, "published_parsed", None) or getattr(e, "updated_parsed", None)
+            pub_ts     = calendar.timegm(pub_struct) if pub_struct else None
+
             desc = _html.unescape(re.sub(r"<[^>]+>", " ", raw_desc))
             desc = re.sub(r"\s+", " ", desc).strip()
 
             if guid:
                 items.append({
-                    "guid":       guid,
-                    "title":      title,
-                    "link":       link,
-                    "desc":       desc,
-                    "image":      image_url,
-                    "categories": categories,
+                    "guid":         guid,
+                    "title":        title,
+                    "link":         link,
+                    "desc":         desc,
+                    "image":        image_url,
+                    "categories":   categories,
+                    "published_ts": pub_ts,
                 })
+        if not items:
+            logger.warning("Feed returned 0 items [%s] (status=%s, bozo=%s)",
+                           url, resp.status_code, getattr(parsed, "bozo_exception", None))
         return items
     except Exception as exc:
         logger.error("Feed parse [%s]: %s", url, exc)
         return []
-
-
-
-
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  MASTODON POSTING
@@ -381,9 +433,11 @@ def _truncate_clean(text: str, max_len: int) -> str:
         cut = cut.rsplit(" ", 1)[0]
     return cut.rstrip(" ,;:-") + "…"
 
+
 def format_toot(item: dict, feed: dict) -> tuple:
     """Returns (status_text, wants_image_bool)."""
-    tpl = (feed.get("message_format") or "").strip() or DEFAULT_MSG_FORMAT
+    default_tpl = cfg_get("default_msg_format", DEFAULT_MSG_FORMAT)
+    tpl = (feed.get("message_format") or "").strip() or default_tpl
     wants_image = "(IMAGE)" in tpl
 
     # Remove (IMAGE) token and collapse any blank lines it leaves behind
@@ -407,19 +461,25 @@ def format_toot(item: dict, feed: dict) -> tuple:
             manual_tags.append(f"#{cleaned}")
     manual_tags_str = ", ".join(manual_tags)
 
-    # 2. Build (FEEDTAGS) from RSS <category> tags, skipping any already in (HASHTAGS)
+    # 2. Build (FEEDTAGS) from RSS <category> tags, capped at max_feedtags
+    raw_max_ft = feed.get("max_feedtags")
+    max_ft = int(raw_max_ft) if raw_max_ft is not None else int(cfg_get("default_max_feedtags", str(DEFAULT_MAX_FEEDTAGS)))
+
     feed_tags = []
-    for raw in (item.get("categories") or []):
-        words = re.findall(r"[A-Za-z0-9]+", _html.unescape(str(raw)))
-        if not words:
-            continue
-        pascal_case_tag = "".join(w[0].upper() + w[1:] for w in words)
-        if pascal_case_tag.isdigit():
-            continue
-        key = pascal_case_tag.lower()
-        if key not in seen:
-            seen.add(key)
-            feed_tags.append(f"#{pascal_case_tag}")
+    if max_ft > 0:
+        for raw in (item.get("categories") or []):
+            words = re.findall(r"[A-Za-z0-9]+", _html.unescape(str(raw)))
+            if not words:
+                continue
+            pascal_case_tag = "".join(w[0].upper() + w[1:] for w in words)
+            if pascal_case_tag.isdigit():
+                continue
+            key = pascal_case_tag.lower()
+            if key not in seen:
+                seen.add(key)
+                feed_tags.append(f"#{pascal_case_tag}")
+                if len(feed_tags) >= max_ft:
+                    break
     feed_tags_str = ", ".join(feed_tags)
 
     text = text.replace("(TITLE)", title)
@@ -443,7 +503,6 @@ def format_toot(item: dict, feed: dict) -> tuple:
         text = _truncate_clean(text, 500)
 
     return text, wants_image
-
 
 
 def _upload_image(instance_url: str, access_token: str, image_url: str) -> str:
@@ -472,8 +531,6 @@ def _upload_image(instance_url: str, access_token: str, image_url: str) -> str:
     return ""
 
 
-
-
 def execute_feed_run(triggered_by: str = "auto") -> tuple:
     """
     Core scheduler job.
@@ -492,6 +549,9 @@ def execute_feed_run(triggered_by: str = "auto") -> tuple:
                     conn.execute("SELECT * FROM mastodon_accounts WHERE access_token != '' ORDER BY id").fetchall()]
         if not accounts:
             return 0, 0, 0, ["No Mastodon accounts connected."]
+
+        max_age_days = int(get_pref(conn, "default_max_age_days", str(DEFAULT_MAX_AGE_DAYS)) or 0)
+        cutoff_ts = (time.time() - max_age_days * 86400) if max_age_days > 0 else 0
 
         posted = skipped = errors = 0
         lines  = []
@@ -548,7 +608,8 @@ def execute_feed_run(triggered_by: str = "auto") -> tuple:
                 _, raw_items = feed_items[f["id"]]
                 unseen = [
                     i for i in raw_items
-                    if not conn.execute(
+                    if (not cutoff_ts or not i.get("published_ts") or i["published_ts"] >= cutoff_ts)
+                    and not conn.execute(
                         "SELECT 1 FROM posted_items WHERE feed_id=? AND account_id=? AND item_guid=?",
                         (f["id"], acc["id"], i["guid"])
                     ).fetchone()
@@ -691,10 +752,6 @@ def ok_csrf() -> bool:
 def flash(msg: str, ftype: str = "ok") -> None:
     session["flash_msg"]  = msg
     session["flash_type"] = ftype
-
-
-def fmt_dur(s: int) -> str:
-    return f"{s}s" if s < 60 else f"{s//60}m {s%60}s"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -841,6 +898,7 @@ tr:last-child td{border-bottom:none}tr:hover td{background:#f6f8fa}
     <a href="/feeds" class="{{ 'on' if page in ('feeds','feeds_edit') else '' }}">Feeds <span class="b bb" style="font-size:10px;padding:1px 6px">{{ feed_count }}</span></a>
     <a href="/accounts" class="{{ 'on' if page=='accounts' else '' }}">Accounts <span class="b {{ 'bg' if mc_connected else 'br' }}" style="font-size:10px;padding:1px 6px">{{ total_accounts }}</span></a>
     <a href="/log" class="{{ 'on' if page=='log' else '' }}">Run Log</a>
+    <a href="/settings" class="{{ 'on' if page=='settings' else '' }}">Settings</a>
     <a href="/logout" class="out">Logout</a>
   </nav>
 </header>
@@ -928,16 +986,20 @@ tr:last-child td{border-bottom:none}tr:hover td{background:#f6f8fa}
       <div class="row" style="margin-top:4px">
         <div class="fg" style="flex:3">
           <label>Hashtags <span class="h">comma-separated, without # (inserted by (HASHTAGS))</span></label>
-          <input type="text" name="hashtags" placeholder="python, news, opensource">
+          <input type="text" name="hashtags" value="{{ prefs.default_hashtags }}" placeholder="python, news, opensource">
+        </div>
+        <div class="fg" style="flex:1;min-width:120px">
+          <label>Post Limit <span class="h">(per run)</span></label>
+          <input type="number" name="post_limit" min="1" max="50" value="{{ prefs.default_post_limit }}" required>
         </div>
         <div class="fg" style="flex:1;min-width:130px">
-          <label>Post Limit <span class="h">(per run)</span></label>
-          <input type="number" name="post_limit" min="1" max="50" value="{{ DEFAULT_POST_LIMIT }}" required>
+          <label>Max Feed Tags <span class="h">(0 = none)</span></label>
+          <input type="number" name="max_feedtags" min="0" max="20" value="{{ prefs.default_max_feedtags }}" required>
         </div>
       </div>
       <div class="fg" style="margin-top:4px">
         <label>Message Format <span class="h">variables: (TITLE), (LINK), (SUMMARY), (FEEDTAGS), (HASHTAGS), (IMAGE)</span></label>
-        <textarea name="message_format" rows="5" placeholder="(TITLE)&#10;&#10;(LINK)&#10;&#10;(FEEDTAGS) (HASHTAGS)&#10;&#10;(SUMMARY)">{{ DEFAULT_MSG_FORMAT }}</textarea>
+        <textarea name="message_format" rows="9" placeholder="(TITLE)&#10;&#10;(LINK)&#10;&#10;(FEEDTAGS) (HASHTAGS)&#10;&#10;(SUMMARY)">{{ prefs.default_msg_format }}</textarea>
         <details class="fmt-help">
           <summary>ℹ️ Format of the message &amp; placeholder variables</summary>
           <div class="fmt-help-body">
@@ -1062,9 +1124,13 @@ tr:last-child td{border-bottom:none}tr:hover td{background:#f6f8fa}
           <label>Hashtags <span class="h">comma-separated, without # symbol, inserted with the <code>(HASHTAGS)</code> variable</span></label>
           <input type="text" name="hashtags" value="{{ feed_obj.hashtags or '' }}" placeholder="python, news, tech">
         </div>
-        <div class="fg" style="flex:1;min-width:130px">
+        <div class="fg" style="flex:1;min-width:120px">
           <label>Post Limit <span class="h">(per run)</span></label>
           <input type="number" name="post_limit" min="1" max="50" value="{{ feed_obj.post_limit or DEFAULT_POST_LIMIT }}" required>
+        </div>
+        <div class="fg" style="flex:1;min-width:130px">
+          <label>Max Feed Tags <span class="h">(0 = none)</span></label>
+          <input type="number" name="max_feedtags" min="0" max="20" value="{{ feed_obj.max_feedtags if feed_obj.max_feedtags is not none else prefs.default_max_feedtags }}" required>
         </div>
       </div>
       <div class="fg" style="margin-top:4px">
@@ -1227,6 +1293,64 @@ tr:last-child td{border-bottom:none}tr:hover td{background:#f6f8fa}
   </div>
   {% endif %}
 </div>
+{# ─── SETTINGS ───────────────────────────────────────────────────────────── #}
+{% elif page == "settings" %}
+<div class="ph"><h1>⚙️ Settings</h1><p>Global defaults applied when adding new RSS feeds</p></div>
+
+<div class="card">
+  <div class="ch"><h2>📡 Default Feed Preferences</h2></div>
+  <div class="cb">
+    <form method="POST" action="/settings">
+      <input type="hidden" name="_t" value="{{ csrf }}">
+      <div class="row">
+        <div class="fg">
+          <label>Default Post Limit <span class="h">(max items per feed per run)</span></label>
+          <input type="number" name="default_post_limit" min="1" max="50" value="{{ prefs.default_post_limit }}" required>
+        </div>
+        <div class="fg">
+          <label>Default Max Feed Tags <span class="h">(max tags pulled from feed items, 0 = none)</span></label>
+          <input type="number" name="default_max_feedtags" min="0" max="20" value="{{ prefs.default_max_feedtags }}" required>
+        </div>
+      </div>
+      <div class="row" style="margin-top:4px">
+        <div class="fg" style="flex:3">
+          <label>Default Hashtags <span class="h">comma-separated, without # symbol, any hashtags that you specify here will pre-fill new feeds</span></label>
+          <input type="text" name="default_hashtags" value="{{ prefs.default_hashtags }}" placeholder="news, tech">
+        </div>
+        <div class="fg" style="flex:1;min-width:140px">
+          <label>Max Post Age (Days) <span class="h">(0 = no limit)</span></label>
+          <input type="number" name="default_max_age_days" min="0" max="365" value="{{ prefs.default_max_age_days }}" required>
+        </div>
+      </div>
+      <div class="fg" style="margin-top:4px">
+        <label>Default Message Format <span class="h">variables: <code>(TITLE)</code>, <code>(LINK)</code>, <code>(SUMMARY)</code>, <code>(FEEDTAGS)</code>, <code>(HASHTAGS)</code>, <code>(IMAGE)</code></span></label>
+        <textarea name="default_msg_format" rows="5" required>{{ prefs.default_msg_format }}</textarea>
+        <details class="fmt-help">
+          <summary>ℹ️ How to use placeholder variables</summary>
+          <div class="fmt-help-body">
+            <p>Use placeholder variables: <code>(TITLE)</code>, <code>(LINK)</code>, <code>(IMAGE)</code>, <code>(SUMMARY)</code>, <code>(FEEDTAGS)</code>, <code>(HASHTAGS)</code></p>
+            <ul>
+              <li><code>(TITLE)</code> is the <code>&lt;title&gt;</code> tag.</li>
+              <li><code>(LINK)</code> is the permalink in the item. Usually <code>&lt;link&gt;</code> or <code>&lt;guid&gt;</code>.</li>
+              <li><code>(SUMMARY)</code> contains the first sentences from <code>&lt;description&gt;</code> or <code>&lt;content:encoded&gt;</code>, automatically shortened so the overall post stays under 500 characters.</li>
+              <li><code>(FEEDTAGS)</code> are the strings in each <code>&lt;category&gt;</code> tag, converted to comma-separated hashtags. <code>"Personal"</code>, <code>"Stuff I like"</code> becomes <code>#Personal, #StuffILike</code>. Numeric-only (<code>"123"</code>) strings are ignored for lack of Mastodon support. Any character that is not a letter or a number (including spaces) gets removed, and then each word is capitalized like PascalCase.</li>
+              <li><code>(HASHTAGS)</code> inserts the custom hashtags configured in the Hashtags field above.</li>
+              <li><code>(IMAGE)</code> will upload the picture for that item. Usually at <code>&lt;image&gt;</code> or <code>&lt;itunes:image&gt;</code> — alternatively, it will try with the first picture inside the HTML of the description, if there is one.</li>
+              <li>You can use line breaks and emojis, but no HTML.</li>
+            </ul>
+            <p><strong>Examples:</strong></p>
+            <ul>
+              <li><code>New post! (TITLE) Read more here (LINK)</code></li>
+              <li><code>(IMAGE) (FEEDTAGS) (HASHTAGS)</code></li>
+              <li><code>(TITLE) (SUMMARY) (IMAGE)</code></li>
+            </ul>
+          </div>
+        </details>
+      </div>
+      <div style="margin-top:6px"><button type="submit" class="btn bp">Save Settings</button></div>
+    </form>
+  </div>
+</div>
 {% endif %}
 
 </div><!-- /wrap -->
@@ -1302,6 +1426,7 @@ document.querySelectorAll('.acc-check input[type=checkbox]:checked').forEach(fun
 #  RENDER HELPER
 # ══════════════════════════════════════════════════════════════════════════════
 
+
 def render(page: str, **extra):
     db = get_db()
     feed_count   = db.execute("SELECT COUNT(*) FROM feeds").fetchone()[0]
@@ -1317,7 +1442,10 @@ def render(page: str, **extra):
     ctx = dict(
         page=page, APP_NAME=APP_NAME, APP_VERSION=APP_VERSION,
         DEFAULT_MSG_FORMAT=DEFAULT_MSG_FORMAT,
-        RSS_INTERVAL_MINS=RSS_INTERVAL_MINS, API_DELAY=API_DELAY, DEFAULT_POST_LIMIT=DEFAULT_POST_LIMIT,
+        RSS_INTERVAL_MINS=RSS_INTERVAL_MINS, API_DELAY=API_DELAY,
+        DEFAULT_POST_LIMIT=DEFAULT_POST_LIMIT,
+        DEFAULT_MAX_FEEDTAGS=DEFAULT_MAX_FEEDTAGS,
+        DEFAULT_MAX_AGE_DAYS=DEFAULT_MAX_AGE_DAYS,
         feed_count=feed_count, active_feeds=active_fds,
         total_accounts=total_accs, mc_connected=total_accs > 0,
         posted_total=posted_tot, run_count=run_count,
@@ -1326,6 +1454,13 @@ def render(page: str, **extra):
         csrf=get_csrf(),
         flash_msg=session.pop("flash_msg", ""),
         flash_type=session.pop("flash_type", "ok"),
+        prefs={
+            "default_post_limit":   get_pref(db, "default_post_limit", str(DEFAULT_POST_LIMIT)),
+            "default_max_feedtags": get_pref(db, "default_max_feedtags", str(DEFAULT_MAX_FEEDTAGS)),
+            "default_max_age_days": get_pref(db, "default_max_age_days", str(DEFAULT_MAX_AGE_DAYS)),
+            "default_msg_format":   get_pref(db, "default_msg_format", DEFAULT_MSG_FORMAT),
+            "default_hashtags":     get_pref(db, "default_hashtags", ""),
+        },
         last_log=None, feeds=[], run_logs=[],
         accounts=[], all_accounts=[], feed_obj=None, feed_account_ids=[],
     )
@@ -1341,7 +1476,7 @@ def render(page: str, **extra):
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
-    if session.get("admin"):
+    if session.get("admin") and ADMIN_PASSWORD:
         return redirect(url_for("dashboard"))
 
     needs_setup = not bool(ADMIN_PASSWORD)
@@ -1377,7 +1512,7 @@ def login():
     return render_template_string(
         TEMPLATE, page="login", APP_NAME=APP_NAME, APP_VERSION=APP_VERSION,
         error=error, needs_setup=needs_setup, default_user=ADMIN_USERNAME,
-        csrf=get_csrf(), flash_msg="", flash_type="ok",
+        csrf=get_csrf(), flash_msg="", flash_type="ok", prefs={},
         feed_count=0, active_feeds=0, total_accounts=0, mc_connected=False,
         posted_total=0, run_count=0, RSS_INTERVAL_MINS=RSS_INTERVAL_MINS,
         API_DELAY=API_DELAY, POST_LIMIT=DEFAULT_POST_LIMIT,
@@ -1450,27 +1585,32 @@ def feeds_add():
         flash("Security error.", "er")
         return redirect(url_for("feeds"))
 
+    db       = get_db()
     url      = request.form.get("url", "").strip()
     name     = request.form.get("name", "").strip()
     hashtags = request.form.get("hashtags", "").strip()
-    msg_fmt  = request.form.get("message_format", "").strip() or DEFAULT_MSG_FORMAT
-    accs     = request.form.getlist("accounts")  # list of account id strings
+    msg_fmt  = request.form.get("message_format", "").strip() or get_pref(db, "default_msg_format", DEFAULT_MSG_FORMAT)
+    accs     = request.form.getlist("accounts")
 
     try:
-        post_limit = max(1, int(request.form.get("post_limit") or DEFAULT_POST_LIMIT))
+        post_limit = max(1, int(request.form.get("post_limit") or get_pref(db, "default_post_limit", str(DEFAULT_POST_LIMIT))))
     except ValueError:
         post_limit = DEFAULT_POST_LIMIT
+
+    try:
+        max_feedtags = max(0, min(20, int(request.form.get("max_feedtags", get_pref(db, "default_max_feedtags", str(DEFAULT_MAX_FEEDTAGS))))))
+    except ValueError:
+        max_feedtags = DEFAULT_MAX_FEEDTAGS
 
     if not url.startswith(("http://", "https://")):
         flash("Invalid feed URL.", "er")
         return redirect(url_for("feeds"))
 
-    db = get_db()
     try:
         from urllib.parse import urlparse as _up
         db.execute(
-            "INSERT INTO feeds (url,name,hashtags,message_format,post_limit) VALUES(?,?,?,?,?)",
-            (url, name or (_up(url).hostname or url), hashtags, msg_fmt, post_limit),
+            "INSERT INTO feeds (url,name,hashtags,message_format,post_limit,max_feedtags) VALUES(?,?,?,?,?,?)",
+            (url, name or (_up(url).hostname or url), hashtags, msg_fmt, post_limit, max_feedtags),
         )
         db.commit()
         fid = db.execute("SELECT id FROM feeds WHERE url=?", (url,)).fetchone()["id"]
@@ -1504,20 +1644,25 @@ def feeds_edit(fid: int):
         name     = request.form.get("name", "").strip()
         url      = request.form.get("url", "").strip()
         hashtags = request.form.get("hashtags", "").strip()
-        msg_fmt  = request.form.get("message_format", "").strip() or DEFAULT_MSG_FORMAT
+        msg_fmt  = request.form.get("message_format", "").strip() or get_pref(db, "default_msg_format", DEFAULT_MSG_FORMAT)
         accs     = request.form.getlist("accounts")
 
         try:
-            post_limit = max(1, int(request.form.get("post_limit") or DEFAULT_POST_LIMIT))
+            post_limit = max(1, int(request.form.get("post_limit") or get_pref(db, "default_post_limit", str(DEFAULT_POST_LIMIT))))
         except ValueError:
             post_limit = DEFAULT_POST_LIMIT
+
+        try:
+            max_feedtags = max(0, min(20, int(request.form.get("max_feedtags", DEFAULT_MAX_FEEDTAGS))))
+        except ValueError:
+            max_feedtags = DEFAULT_MAX_FEEDTAGS
 
         if not url.startswith(("http://", "https://")):
             flash("Invalid URL.", "er")
         else:
             db.execute(
-                "UPDATE feeds SET name=?,url=?,hashtags=?,message_format=?,post_limit=? WHERE id=?",
-                (name, url, hashtags, msg_fmt, post_limit, fid),
+                "UPDATE feeds SET name=?,url=?,hashtags=?,message_format=?,post_limit=?,max_feedtags=? WHERE id=?",
+                (name, url, hashtags, msg_fmt, post_limit, max_feedtags, fid),
             )
             db.execute("DELETE FROM feed_accounts WHERE feed_id=?", (fid,))
             for aid in accs:
@@ -1536,6 +1681,7 @@ def feeds_edit(fid: int):
         "SELECT * FROM mastodon_accounts WHERE access_token!='' ORDER BY id"
     ).fetchall()]
     return render("feeds_edit", feed_obj=fo, all_accounts=accs, feed_account_ids=cur_ids)
+
 
 @app.route("/feeds/toggle/<int:fid>")
 @admin_required
@@ -1755,6 +1901,48 @@ def log_clear():
     db.commit()
     flash("Run log cleared.")
     return redirect(url_for("run_log"))
+
+
+# ─── Global Settings ──────────────────────────────────────────────────────────
+
+@app.route("/settings", methods=["GET", "POST"])
+@admin_required
+def settings_page():
+    db = get_db()
+    if request.method == "POST":
+        if not ok_csrf():
+            flash("Security error.", "er")
+            return redirect(url_for("settings_page"))
+
+        try:
+            post_limit = max(1, min(50, int(request.form.get("default_post_limit") or DEFAULT_POST_LIMIT)))
+        except ValueError:
+            post_limit = DEFAULT_POST_LIMIT
+
+        try:
+            max_feedtags = max(0, min(20, int(request.form.get("default_max_feedtags", DEFAULT_MAX_FEEDTAGS))))
+        except ValueError:
+            max_feedtags = DEFAULT_MAX_FEEDTAGS
+
+        try:
+            max_age_days = max(0, min(365, int(request.form.get("default_max_age_days", DEFAULT_MAX_AGE_DAYS))))
+        except ValueError:
+            max_age_days = DEFAULT_MAX_AGE_DAYS
+
+        msg_fmt  = request.form.get("default_msg_format", "").strip() or DEFAULT_MSG_FORMAT
+        hashtags = request.form.get("default_hashtags", "").strip()
+
+        set_pref(db, "default_post_limit", str(post_limit))
+        set_pref(db, "default_max_feedtags", str(max_feedtags))
+        set_pref(db, "default_max_age_days", str(max_age_days))
+        set_pref(db, "default_msg_format", msg_fmt)
+        set_pref(db, "default_hashtags", hashtags)
+        db.commit()
+        flash("Settings saved.")
+        return redirect(url_for("settings_page"))
+
+    return render("settings")
+
 
 
 # ══════════════════════════════════════════════════════════════════════════════

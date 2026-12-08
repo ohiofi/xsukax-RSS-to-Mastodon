@@ -4,7 +4,7 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-blue)](https://www.python.org/)
-[![Version](https://img.shields.io/badge/version-2.1.0--ohiofi-green)]()
+[![Version](https://img.shields.io/badge/version-2.1.261207--ohiofi-green)]()
 
 ---
 
@@ -36,6 +36,7 @@ Key capabilities at a glance:
 - Cap throughput per feed and per account (`Max/run`) with **round-robin rotation** across linked feeds.
 - Monitor scheduler activity through a **live countdown timer** and detailed run log.
 - Trigger feed processing **manually** at any time alongside the automatic schedule.
+- Configure **global feed defaults** and a **max post age cutoff** (`/settings`) so newly added feeds pre-fill cleanly and stale backlog items are skipped.
 
 ---
 
@@ -82,15 +83,18 @@ All RSS feed content is passed through `html.unescape()` and an HTML-tag-strippi
 - **Single-file deployment** — the entire application is `xrss2mas.py`. No build step, no asset pipeline, no template directory.
 - **Multi-instance, multi-account** — connect accounts on Mastodon.social, Fosstodon, your private instance, or all three simultaneously.
 - **Flexible feed-to-account mapping** — one feed can publish to many accounts; one account can receive from many feeds. Many-to-many, fully configurable.
-- **Per-feed Mastofeed-style templates & hashtags** — customize each feed's post layout with `(TITLE)`, `(LINK)`, `(SUMMARY)` (auto-trimmed to keep posts ≤ 500 characters), `(FEEDTAGS)` (PascalCase `<category>` tags), `(HASHTAGS)` (manual tags, deduplicated case-insensitively with `(FEEDTAGS)`), and `(IMAGE)`.
+- **Per-feed Mastofeed-style templates & hashtags** — customize each feed's post layout with `(TITLE)`, `(LINK)`, `(SUMMARY)` (auto-trimmed to keep posts ≤ 500 characters), `(FEEDTAGS)` (PascalCase `<category>` tags, capped per feed via `Max Feed Tags`), `(HASHTAGS)` (manual tags, deduplicated case-insensitively with `(FEEDTAGS)`), and `(IMAGE)`.
+- **Global defaults & max post age cutoff** — configure default hashtags, post limit, max feed tags, message format, and a global `Max Post Age (Days)` cutoff (`7` days by default, `0` for unlimited) on the `/settings` page to prevent flooding timelines with old backlog entries.
 - **Automatic media extraction & upload** — extracts images from `<itunes:image>`, `<image>`, `<media:content>`, `<media:thumbnail>`, image enclosures, or the first HTML `<img>` tag and attaches them via `POST /api/v2/media`.
-- **WAF-compatible feed fetching** — fetches feeds via `requests` with standard browser `User-Agent` and `Accept` headers and a 15-second timeout to avoid CloudFront/WAF `403` blocks and hung runs.
+- **WAF-compatible feed fetching** — fetches feeds with standard browser headers and a 15-second timeout, automatically using `curl_cffi` Chrome TLS/HTTP/2 impersonation when installed (with automatic fallback to `requests`) to bypass Akamai/CloudFront bot checks and tarpits.
 - **Deduplication** — the `posted_items` table records every `(feed_id, account_id, item_guid)` triplet. Items are never re-posted, even across manual and scheduled runs.
 - **Oldest-first posting with round-robin rotation** — within a single run, unseen items are queued oldest-first up to each feed's `post_limit`, then interleaved across linked feeds in round-robin rotation up to each account's `Max/run` cap.
 - **Live scheduler countdown** — the dashboard displays a real-time progress bar and countdown to the next scheduled run, updated via client-side JavaScript without polling the server.
 - **Run log** — every automatic and manual run records the number of posts, skips, errors, duration in milliseconds, and a per-item summary, viewable from the web UI.
 - **Automatic schema migration** — on startup, missing columns are added to existing databases transparently, enabling in-place upgrades from earlier versions.
-- **Zero external dependencies beyond pip** — Flask, APScheduler, feedparser, Requests, and python-dotenv are the only third-party packages required.
+- **Zero external dependencies beyond pip** — Flask, APScheduler, feedparser, Requests, and python-dotenv are the only required third-party packages (plus optional `curl_cffi` for TLS-fingerprinted feeds).
+
+
 ---
 
 ## Installation Instructions
@@ -127,16 +131,18 @@ pip install flask apscheduler feedparser requests python-dotenv
 Open `xrss2mas.py` and adjust the constants at the top of the file before the first run:
 
 ```python
-MASTODON_APP_NAME  = "xsukaxRSStoMastodon"
-RSS_INTERVAL_MINS  = 30        # Feed check interval in minutes
-WEB_HOST           = "127.0.0.1"
-WEB_PORT           = 5067
-BASE_DIR           = os.path.dirname(os.path.abspath(__file__))
-DB_PATH            = os.path.join(BASE_DIR, "rss_mastodon.db")
-ENV_FILE           = os.path.join(BASE_DIR, ".env")
-DEFAULT_POST_LIMIT = 5         # Max new posts per feed/account pair per run
-API_DELAY          = 0.7       # Seconds between Mastodon API calls
-DEFAULT_MSG_FORMAT = "(TITLE)\n\n(LINK)\n\n(FEEDTAGS) (HASHTAGS)\n\n(SUMMARY)"
+MASTODON_APP_NAME    = "xsukaxRSStoMastodon"
+RSS_INTERVAL_MINS    = 30        # Feed check interval in minutes
+WEB_HOST             = "127.0.0.1"
+WEB_PORT             = 5067
+BASE_DIR             = os.path.dirname(os.path.abspath(__file__))
+DB_PATH              = os.path.join(BASE_DIR, "rss_mastodon.db")
+ENV_FILE             = os.path.join(BASE_DIR, ".env")
+DEFAULT_POST_LIMIT   = 5         # Max new posts per feed/account pair per run
+DEFAULT_MAX_FEEDTAGS = 2         # Max category hashtags generated per post (0 = none)
+DEFAULT_MAX_AGE_DAYS = 7         # Ignore items older than N days (0 = no limit)
+API_DELAY            = 0.7       # Seconds between Mastodon API calls
+DEFAULT_MSG_FORMAT   = "(TITLE)\n\n(LINK)\n\n(FEEDTAGS) (HASHTAGS)\n\n(SUMMARY)"
 ```
 
 ### Step 4 — Run the Application
@@ -148,7 +154,7 @@ python xrss2mas.py
 The application will log startup information to stdout and begin listening:
 
 ```
-2026-12-06 12:00:00 [INFO] Starting xsukax RSS to Mastodon v2.1.0-ohiofi  →  http://127.0.0.1:5067
+2026-12-06 12:00:00 [INFO] Starting xsukax RSS to Mastodon v2.1.261207-ohiofi  →  http://127.0.0.1:5067
 ```
 
 Open your browser and navigate to `http://127.0.0.1:5067`
@@ -194,7 +200,9 @@ Admin credentials (`ADMIN_USERNAME` and `ADMIN_PASSWORD`) are configured on firs
 | `WEB_PORT` | `5067` | TCP port for the web interface |
 | `DB_PATH` | `<BASE_DIR>/rss_mastodon.db` | Path to the SQLite database file |
 | `ENV_FILE` | `<BASE_DIR>/.env` | Path to the `.env` file storing admin credentials |
-| `DEFAULT_POST_LIMIT` | `5` | Default maximum new posts per feed/account per run |
+| `DEFAULT_POST_LIMIT` | `5` | Default maximum new posts per feed/account per run (overridable in `/settings`) |
+| `DEFAULT_MAX_FEEDTAGS` | `2` | Default maximum `<category>` hashtags generated for `(FEEDTAGS)` (`0` = none; overridable in `/settings` and per feed) |
+| `DEFAULT_MAX_AGE_DAYS` | `7` | Ignore feed items older than this many days (`0` = no age limit; configurable in `/settings`) |
 | `API_DELAY` | `0.7` | Delay in seconds between consecutive Mastodon API calls |
 | `DEFAULT_MSG_FORMAT` | `"(TITLE)\n\n(LINK)\n\n(FEEDTAGS) (HASHTAGS)\n\n(SUMMARY)"` | Default status template used when a feed's message format is left blank |
 
@@ -232,7 +240,7 @@ flowchart TD
     J[Fetch Active Feeds Once via requests] --> K[Parse Items with feedparser]
     K --> L{New Items?}
     L -->|No| M[Update last_fetched_at, skip]
-    L -->|Yes| N[Filter Already-Posted GUIDs per Account]
+    L -->|Yes| N[Filter Age Cutoff & Already-Posted GUIDs per Account]
     N --> O[Cap per Feed & Interleave Round-Robin up to Account Max/run]
     O --> P[Format Toot & Upload Image if Enabled]
     P --> Q[POST to Mastodon API]
@@ -252,20 +260,25 @@ Navigate to `http://127.0.0.1:5067`. On first launch, enter your desired admin u
 
 Go to **Accounts → Connect New Account**. Enter your Mastodon instance domain or URL (e.g., `mastodon.social`). You will be redirected to your Mastodon instance to authorize `write:statuses`, `write:media`, and `read:accounts`. After approval, you are returned to the Accounts page where you can also configure each account's **Max/run** post cap.
 
-#### 3. Add RSS Feeds
+#### 3. Configure Global Settings (Optional)
+
+Go to **Settings** to customize the defaults used to pre-fill new feeds (**Default Post Limit**, **Default Max Feed Tags**, **Default Hashtags**, and **Default Message Format**) as well as **Max Post Age (Days)** (`0` disables the age filter).
+
+#### 4. Add RSS Feeds
 
 Go to **Feeds → Add Feed**. Provide:
 
 - **Feed URL** — the RSS or Atom URL (e.g., `https://example.com/feed.xml`)
 - **Display Name** — a label shown in the dashboard and run logs (e.g., `"Tech News"`)
-- **Hashtags** — comma-separated tags without the `#` symbol (inserted via `(HASHTAGS)`)
-- **Post Limit (per run)** — maximum unseen items queued from this feed per run (defaults to `DEFAULT_POST_LIMIT`)
+- **Hashtags** — comma-separated tags without the `#` symbol (inserted via `(HASHTAGS)`, pre-filled from Settings)
+- **Post Limit (per run)** — maximum unseen items queued from this feed per run
+- **Max Feed Tags** — maximum `<category>` hashtags included via `(FEEDTAGS)` (`0` disables feed tags)
 - **Message Format** — custom Mastofeed-style template using `(TITLE)`, `(LINK)`, `(SUMMARY)`, `(FEEDTAGS)`, `(HASHTAGS)`, and `(IMAGE)`
 - **Post to Accounts** — select one or more connected Mastodon accounts to receive this feed's posts
 
 Feeds can be edited, paused/resumed, or deleted at any time from the **Feed List**.
 
-#### 4. Monitor the Scheduler
+#### 5. Monitor the Scheduler
 
 The **Dashboard** displays:
 
@@ -275,7 +288,7 @@ The **Dashboard** displays:
 
 To trigger an immediate run without waiting for the interval, click **Run Now**.
 
-#### 5. Review the Run Log
+#### 6. Review the Run Log
 
 Navigate to **Run Log** to see a detailed history of every run, including trigger type (`auto` or `manual`), posts published, errors encountered, duration in milliseconds, and a per-item summary.
 
@@ -305,6 +318,8 @@ Supported template variables:
 ### Character Limit
 
 The formatter ensures the final status is always ≤ 500 characters, trimming `(SUMMARY)` first at clean word boundaries to fit the remaining character budget (and falling back to clean truncation of the full post if a template without `(SUMMARY)` still exceeds 500 characters).
+
+## Architecture & Data Flow
 
 ### OAuth Flow Detail
 

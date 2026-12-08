@@ -2,6 +2,16 @@
 
 All notable changes to this fork (`ohiofi/xsukax-RSS-to-Mastodon`) are documented in this file.
 
+## [2.1.261207-ohiofi] - 2026-12-07
+
+### Added
+- **Global Settings Page (`/settings`):** Added a new navigation tab and settings view to configure default values applied when creating new feeds (`default_post_limit`, `default_max_feedtags`, `default_hashtags`, `default_msg_format`, and `default_max_age_days`).
+- **Max Feed Tags Cap (`max_feedtags`):** Added a per-feed `Max Feed Tags` setting (defaulting to `2`, with `0` disabling category tags) and automatic SQLite schema migration so `(FEEDTAGS)` can be capped independently of manual `(HASHTAGS)`.
+- **Max Post Age Filter (`default_max_age_days`):** Added publication timestamp parsing (`published_parsed` / `updated_parsed`) in `parse_feed()` and a global age cutoff (defaulting to `7` days, `0` for unlimited) in `execute_feed_run()` to prevent posting stale backlog entries when adding feeds.
+
+### Changed
+- **New Feed Pre-fill & Template Fallback:** Updated the Add Feed form to pre-populate `Hashtags`, `Post Limit`, `Max Feed Tags`, and `Message Format` from saved global preferences, and updated `format_toot()` to fall back to `default_msg_format` when a feed's template is blank.
+
 ## [2.1.0-ohiofi] - 2026-12-06
 
 ### Added
@@ -21,4 +31,4 @@ All notable changes to this fork (`ohiofi/xsukax-RSS-to-Mastodon`) are documente
 ## [2.0.0] - Upstream
 
 ### Added
-- Initial multi-instance edition by [xsukax](https://github.com/xsukax/xsukax-RSS-to-Mastodon) under GPL-3.0[cite: 3].
+- Initial multi-instance edition by [xsukax](https://github.com/xsukax/xsukax-RSS-to-Mastodon) under GPL-3.0
